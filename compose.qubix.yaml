@@ -1,0 +1,25 @@
+name: qubix-billing
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: Qx-Suite
+    labels:
+      com.qubix.component: billing-synthetic
+    environment:
+      POSTGRES_USER: qx_admin
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${QX_ADMIN_PASSWORD:?Configure .env.qubix.local}
+      QX_LAB_PASSWORD: ${QX_LAB_PASSWORD:?Configure .env.qubix.local}
+    ports:
+      - "127.0.0.1:55482:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./scripts/qubix-init.sql:/docker-entrypoint-initdb.d/01-qubix.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U qx_lab -d qx_billing_lab"]
+      start_period: 180s
+      interval: 5s
+      timeout: 3s
+      retries: 12
+volumes:
+  data:
