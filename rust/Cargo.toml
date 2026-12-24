@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+lab = []
+
 [dependencies]
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

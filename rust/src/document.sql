@@ -3,7 +3,7 @@
 WITH checked AS (
     SELECT k.id AS key_id, d.id AS document_id, CASE
         WHEN k.status <> 'ACTIVE' OR k.revoked_at IS NOT NULL
-          OR k.expires_at < timezone('UTC', clock_timestamp())
+          OR k.expires_at <= clock_timestamp()
           OR k.integration_profile = 'billing-consumer-v2' THEN 'invalid'
         WHEN d.id IS NULL OR c.id IS NULL OR t.status <> 'ACTIVE' OR c.status <> 'ACTIVE' THEN 'missing'
         WHEN (k.environment = 'TEST' AND d.environment <> 'SANDBOX')

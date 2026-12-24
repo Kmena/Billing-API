@@ -1,5 +1,7 @@
 # Piloto de lecturas · QQ 02
 
+La [biblioteca de acceso de QQ 03](#acceso-previo-a-la-emisión--qq-03) comparte la autenticación del piloto. El proxy y el binario del piloto conservan sus dos rutas de lectura.
+
 Nginx publica únicamente GET de `/health/ready` y `/api/v1/fiscal-documents/{id}` en un puerto aleatorio de 127.0.0.1. El piloto no tiene firma, XML, cola ni cliente de Hacienda. El ejecutable SQLx obtiene `DATABASE_URL` de una cuenta sin escrituras. Para evitar consumir secretos del entorno, el ensayo crea y destruye su propia base y una cuenta aleatoria en Qx-Suite, nunca usa la URL de administración en los contenedores. La conexión sin TLS y los puertos efímeros son exclusivos del laboratorio local.
 
 ## Repetición
@@ -31,7 +33,31 @@ La prueba de concurrencia añade una lectura de control y tres GET simultáneos 
 
 Con clave válida, la [fila 99 de la matriz](../scripts/qq01/contracts.csv) enumera 400 genérico de formato. El controlador de STAG recibe una cadena sin validar el UUID y el acceso por Prisma falla con 500 para `not-a-uuid`. Prevalece la observación HTTP del controlador de referencia. El piloto reproduce el 500 con la respuesta pública del filtro original. Para ese único caso el ensayo compara el mensaje de Rust con la rama pública del filtro ejecutada en aislamiento, porque el modo test de Nest puede exponer detalles de Prisma. Se conserva el 404 para un UUID válido ausente o ajeno y el 401 de la guarda antes de interpretar el ID cuando falta la clave.
 
-## Evidencia
+## Acceso previo a la emisión · QQ 03
+
+Desde la misma carpeta y con los requisitos del piloto, ejecutar las pruebas de acceso en una sesión sin conexiones heredadas.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+if ($env:DATABASE_URL -or $env:QX_ADMIN_PASSWORD) { throw 'Conexiones heredadas' }
+docker run --rm --network none -v "$((Resolve-Path rust).Path):/src:ro" -v qx-billing-cargo:/usr/local/cargo -v qx-billing-target:/target -w /src -e CARGO_TARGET_DIR=/target qx-billing-rust:02 sh -ec 'cargo fmt --check && cargo check --locked --offline && cargo test --locked --offline && cargo clippy --all-targets --features lab --locked --offline -- -D warnings && cargo build --release --locked --offline'
+node --env-file=.env.qubix.local rust/lab/issuer.cjs
+```
+
+El [ensayo](lab/issuer.cjs) crea una base privada en Qx-Suite con las migraciones de referencia y ejecuta [la prueba de integración](tests/issuer.rs) en Linux con la función `lab` habilitada. El token del laboratorio identifica la base antes de escribir. El ensayo utiliza solo empresas, claves y secretos sintéticos y libera los recursos temporales. Para repetir la regresión de 02 ejecutar `node --env-file=.env.qubix.local rust/lab/run.cjs` por separado después de compilar en release.
+
+### Interfaz interna
+
+[access::check](src/access/mod.rs) recibe el pool, las cabeceras, la empresa y el ambiente de la operación, una variante tipada y el proveedor de secretos. Requiere SELECT de identidad y configuración e INSERT en `audit_logs`. La cuenta del piloto carece de esos permisos de escritura. El tenant y actor provienen de la clave verificada. La autorización corresponde a una operación y un ámbito, sin permitir por sí sola recuperar un documento arbitrario. Para leer un recurso hay que limitar además la consulta por tenant, empresa y ambiente. Las lecturas históricas no requieren certificado vigente.
+
+Para una nueva orden, la biblioteca informa `readyToIssue`, `reasonCodes`, `warnings`, `checkedAt`, `companyId` y `environment`. Un fallo de auditoría impide autorizar. La respuesta positiva es una comprobación previa. La reserva transaccional de 04 deberá revalidar permisos, configuración y titularidad. Las restricciones de envío de STAG continúan vigentes. QQ 03 no instala rutas de emisión.
+
+- El proveedor `EnvironmentSecrets` consulta las referencias v1 de conexión y certificado exclusivamente dentro del ámbito y la huella esperados. El aprovisionamiento sigue a cargo de la aplicación existente. La extracción y verificación criptográfica del material de firma pertenecen a 06.
+- La identidad para MR se obtiene de la FE 4.4 original mediante XMLTABLE. Se admite XML UTF-8 de hasta 1 MiB con comentarios y secciones CDATA. Antes del análisis se bloquean NUL, DTD y declaraciones de entidades. El XML debe estar bien formado y contener un único receptor directo con tipo y número de identificación coincidentes. La capa fiscal debe comprobar por separado la firma, los datos y la aceptación de la factura. Los permisos de lectura y escritura de MR son independientes.
+- El esquema original carece de series 05, 06 y 07. `FISCAL_SEQUENCE_NOT_FOUND` bloquea cada tipo hasta que exista su serie. Solo en la prueba desechable se ensayan `RECEIVER_ACCEPT`, `RECEIVER_PARTIAL` y `RECEIVER_REJECT` como extensiones del enum. La migración de las series corresponde a 04.
+
+## Evidencia del piloto de lectura
 
 - [Acceso temporal](lab/access.sql) limitado a cinco tablas y columnas concretas. [Pruebas](lab/run.cjs) de denegación incluso sin el valor predeterminado de solo lectura. Comparación de todas las filas y columnas antes y después de Rust. NestJS registra auditoría y uso de claves, por lo que la comprobación de NestJS omite esas dos tablas. No registrar por consola las filas ni las credenciales.
 - [Cabeceras, métodos y comparación por campo](lab/checks.cjs). Se valida cada fecha de error y se normaliza solo esa marca temporal. El identificador de correlación es fijo en la comparación. El código SQL devuelve exclusivamente la proyección pública y vuelve a comprobar la autorización al obtener el documento. La empresa y el ambiente proceden de las relaciones en PostgreSQL. La comprobación adicional del ambiente en el recurso cubre la ausencia de ambiente en la ruta de lectura v1.

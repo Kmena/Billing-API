@@ -1,4 +1,4 @@
-mod auth;
+use billing_read::{auth, error};
 
 use axum::{
     Json, Router,
@@ -7,8 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use chrono::{SecondsFormat, Utc};
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{env, time::Duration};
 use uuid::Uuid;
@@ -20,15 +19,6 @@ fn correlation(headers: &HeaderMap) -> HeaderValue {
         .get(CORRELATION)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_str(&Uuid::new_v4().to_string()).expect("ASCII UUID"))
-}
-
-fn error(status: StatusCode, code: &str, message: &str, id: Option<&HeaderValue>) -> Response {
-    let mut body = json!({"code":code, "message":message,
-        "timestamp":Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)});
-    if let Some(id) = id {
-        body["correlationId"] = json!(id.to_str().unwrap_or_default());
-    }
-    (status, Json(json!({"error":body}))).into_response()
 }
 
 fn unavailable(id: &HeaderValue) -> Response {
@@ -65,7 +55,8 @@ async fn document(
     // v1 auth errors precede the correlation interceptor.
     let key = match auth::authenticate(&headers, &pool).await {
         Ok(key) => key,
-        Err(mut response) => {
+        Err(failure) => {
+            let mut response = failure.into_response();
             if response.status() == StatusCode::SERVICE_UNAVAILABLE {
                 response
                     .headers_mut()
@@ -76,14 +67,7 @@ async fn document(
     };
     let id = correlation(&headers);
     let result = match Uuid::parse_str(&raw_id) {
-        Ok(document_id) => {
-            sqlx::query_as::<_, (String, Option<Value>)>(include_str!("document.sql"))
-                .bind(document_id)
-                .bind(key.id)
-                .bind(key.hash)
-                .fetch_optional(&pool)
-                .await
-        }
+        Ok(document_id) => key.document(&pool, document_id).await,
         Err(_) => {
             // v1 accepts a string, then fails when Prisma tries to read a UUID.
             // Preserve its public error without disclosing parser diagnostics.
@@ -126,9 +110,9 @@ async fn document(
                 "API key is not authorized for the requested fiscal environment.",
                 Some(&id),
             ),
-            _ => return auth::invalid(),
+            _ => return auth::invalid().into_response(),
         },
-        Ok(None) => return auth::invalid(),
+        Ok(None) => return auth::invalid().into_response(),
         Err(_) => unavailable(&id),
     };
     response.headers_mut().insert(CORRELATION, id);

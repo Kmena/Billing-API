@@ -2,8 +2,9 @@ use super::error;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
+use serde_json::Value;
 use sqlx::PgPool;
 use std::time::Duration;
 use tokio::{
@@ -21,15 +22,52 @@ async fn hash_slot() -> Option<SemaphorePermit<'static>> {
 }
 
 pub struct Key {
-    pub id: Uuid,
-    pub hash: String,
+    pub(crate) id: Uuid,
+    pub(crate) hash: String,
 }
 
-fn unauthorized(code: &str, message: &str) -> Response {
-    error(StatusCode::UNAUTHORIZED, code, message, None)
+impl Key {
+    pub async fn document(
+        &self,
+        pool: &PgPool,
+        document_id: Uuid,
+    ) -> Result<Option<(String, Option<Value>)>, sqlx::Error> {
+        sqlx::query_as(include_str!("document.sql"))
+            .bind(document_id)
+            .bind(self.id)
+            .bind(&self.hash)
+            .fetch_optional(pool)
+            .await
+    }
 }
 
-pub fn invalid() -> Response {
+pub struct Failure {
+    status: StatusCode,
+    pub(crate) code: &'static str,
+    message: &'static str,
+}
+
+impl Failure {
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        error(self.status, self.code, self.message, None)
+    }
+}
+
+fn unauthorized(code: &'static str, message: &'static str) -> Failure {
+    Failure {
+        status: StatusCode::UNAUTHORIZED,
+        code,
+        message,
+    }
+}
+
+pub fn invalid() -> Failure {
     unauthorized("API_KEY_INVALID", "The API key provided is invalid.")
 }
 
@@ -40,7 +78,7 @@ fn prefix(raw: &str) -> Option<&str> {
         .then_some(prefix)
 }
 
-pub async fn authenticate(headers: &HeaderMap, pool: &PgPool) -> Result<Key, Response> {
+pub async fn authenticate(headers: &HeaderMap, pool: &PgPool) -> Result<Key, Failure> {
     let mut keys = headers.get_all("x-api-key").iter();
     let Some(raw) = keys.next().filter(|s| !s.is_empty()) else {
         return Err(unauthorized("UNAUTHORIZED", "Missing X-API-Key header."));
@@ -49,17 +87,14 @@ pub async fn authenticate(headers: &HeaderMap, pool: &PgPool) -> Result<Key, Res
         return Err(invalid());
     }
     let raw = raw.to_str().map_err(|_| invalid())?.to_owned();
-    let unavailable = || {
-        error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "SERVICE_UNAVAILABLE",
-            "Service unavailable.",
-            None,
-        )
+    let unavailable = || Failure {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "SERVICE_UNAVAILABLE",
+        message: "Service unavailable.",
     };
     let (id, hash, revoked, expired, v2) = sqlx::query_as::<_, (Uuid, String, bool, bool, bool)>(
         "SELECT id, key_hash, status = 'REVOKED' OR revoked_at IS NOT NULL,
-         status = 'EXPIRED' OR coalesce(expires_at < timezone('UTC', clock_timestamp()), false),
+         status = 'EXPIRED' OR coalesce(expires_at <= clock_timestamp(), false),
          coalesce(integration_profile = 'billing-consumer-v2', false)
          FROM api_keys WHERE key_prefix = $1",
     )
@@ -92,12 +127,11 @@ pub async fn authenticate(headers: &HeaderMap, pool: &PgPool) -> Result<Key, Res
     .map_err(|_| unavailable())?
     .ok_or_else(invalid)?;
     if v2 {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "INTEGRATION_PROFILE_NOT_AUTHORIZED",
-            "Forbidden Exception",
-            None,
-        ));
+        return Err(Failure {
+            status: StatusCode::FORBIDDEN,
+            code: "INTEGRATION_PROFILE_NOT_AUTHORIZED",
+            message: "Forbidden Exception",
+        });
     }
     Ok(Key { id, hash })
 }
