@@ -12,6 +12,34 @@
       "sha256": "d384afef665573606f6499b2182d6070850ada8c93bc40fa7f0f3901a25b9cc8"
     },
     {
+      "documentType": "DEBIT_NOTE",
+      "officialDocument": "NotaDebitoElectronica",
+      "fileName": "NotaDebitoElectronica.xsd",
+      "sourceUrl": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/NotaDebitoElectronica.xsd",
+      "targetNamespace": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/notaDebitoElectronica",
+      "fileSizeBytes": 118992,
+      "sha256": "879b782ce33e91bdca3b7d2dc33642b51dc6b45bc8a15a85c0ee22cc594cee4a"
+    },
+    {
+      "documentType": "CREDIT_NOTE",
+      "officialDocument": "NotaCreditoElectronica",
+      "fileName": "NotaCreditoElectronica.xsd",
+      "sourceUrl": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/NotaCreditoElectronica.xsd",
+      "targetNamespace": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/notaCreditoElectronica",
+      "fileSizeBytes": 118974,
+      "sha256": "a86a86d2f3ad85d050b85b09fd6b8d450beed76f6dcdbe60e0dfe259b3f97ef7"
+    },
+    {
+      "documentType": "RECEIVER_MESSAGE",
+      "officialDocument": "MensajeReceptor",
+      "fileName": "MensajeReceptor.xsd",
+      "retrievalDate": "2026-12-24",
+      "sourceUrl": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/MensajeReceptor.xsd",
+      "targetNamespace": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/mensajeReceptor",
+      "fileSizeBytes": 6394,
+      "sha256": "e1531d77795846bb49df14add8d39b4b8c67f0b898942f52dd671d9ad2b8a805"
+    },
+    {
       "documentType": "TICKET",
       "officialDocument": "TiqueteElectronico",
       "fileName": "TiqueteElectronico.xsd",

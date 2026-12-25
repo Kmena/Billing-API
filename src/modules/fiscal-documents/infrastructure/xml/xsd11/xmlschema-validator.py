@@ -2,11 +2,12 @@
 """Offline XML Schema 1.1 validator for pinned Hacienda schemas.
 
 This helper is an infrastructure detail invoked by Xsd11ValidatorAdapter.
-It intentionally accepts only local file paths and emits bounded JSON output.
+Only local paths or XML on stdin are accepted. Output is bounded JSON.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from decimal import Decimal, ROUND_HALF_UP
@@ -24,6 +25,7 @@ else:
 MAX_MESSAGE_LENGTH = 300
 MAX_ERRORS = 20
 FIVE_PLACES = Decimal("0.00001")
+SIGNATURE = "{http://www.w3.org/2000/09/xmldsig#}Signature"
 
 
 def sanitize(message: str) -> str:
@@ -147,11 +149,53 @@ def fiscal_amount_errors(root) -> list[dict[str, str]]:
     return []
 
 
-def validate_command(schema_path: Path, xml_path: Path, unsigned_structure: bool = False) -> None:
-    schema = compile_schema(schema_path)
-    xml_resource = xmlschema.XMLResource(str(xml_path), allow="local", defuse="always")
+def pinned_schema(schema_path: Path):
+    """Rust runner keeps the official relative ds:import and pinned manifest."""
+    try:
+        folder = schema_path.parent
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        pins = {item["documentType"]: item for item in manifest["assets"]}
+        primary = next(item for item in pins.values() if item["fileName"] == schema_path.name)
+        for path, asset in ((schema_path, primary),
+                            (folder.parent.parent / "xmldsig-core-schema.xsd", pins["XMLDSIG_SCHEMA"])):
+            if hashlib.sha256(path.read_bytes()).hexdigest() != asset["sha256"]:
+                raise ValueError("schema digest")
+        return compile_schema(schema_path)
+    except Exception:
+        emit({"valid": False, "engine": engine_metadata(), "errors": [{
+            "code": "FISCAL_XML_VALIDATOR_CONFIGURATION_INVALID",
+            "message": "Pinned schema unavailable.",
+        }]}, 2)
+
+
+def missing_final_signature(error, schema, root) -> bool:
+    """Only an incomplete root at end of input may omit the signature.
+
+    An unexpected child in that same position also expects ds:Signature.
+    Check the actual element, particle and position, never the diagnostic text.
+    """
+    if not isinstance(error, xmlschema.XMLSchemaChildrenValidationError):
+        return False
+    name = root.tag.rsplit("}", 1)[-1]
+    if name not in ("FacturaElectronica", "TiqueteElectronico",
+                    "NotaCreditoElectronica", "NotaDebitoElectronica", "MensajeReceptor"):
+        return False
+    declaration = schema.elements.get(name)
+    return (
+        declaration is not None and root.tag == declaration.name
+        and error.elem is root and error.index == len(root) and error.invalid_child is None
+        and error.particle is declaration.type.content[-1]
+        and error.particle.name == SIGNATURE and error.particle.min_occurs == 1
+        and error.occurs == 0 and error.expected == [error.particle]
+    )
+
+
+def validate_command(schema_path: Path, xml_path: Path | None, unsigned_structure: bool = False) -> None:
+    schema = compile_schema(schema_path) if xml_path else pinned_schema(schema_path)
+    source = str(xml_path) if xml_path else sys.stdin.buffer
+    xml_resource = xmlschema.XMLResource(source, allow="local", defuse="always")
     if unsigned_structure and any(
-        element.tag == "{http://www.w3.org/2000/09/xmldsig#}Signature"
+        element.tag == SIGNATURE
         for element in xml_resource.root.iter()
     ):
         emit({"valid": False, "engine": engine_metadata(), "errors": [{
@@ -162,13 +206,7 @@ def validate_command(schema_path: Path, xml_path: Path, unsigned_structure: bool
     signature_errors = 0
     for error in schema.iter_errors(xml_resource):
         reason = getattr(error, "reason", None) or str(error)
-        if unsigned_structure and (
-            getattr(error, "path", "") in (
-                "/FacturaElectronica", "/TiqueteElectronico",
-                "/NotaCreditoElectronica", "/NotaDebitoElectronica",
-            )
-            and "Tag 'ds:Signature' expected." in reason
-        ):
+        if unsigned_structure and missing_final_signature(error, schema, xml_resource.root):
             signature_errors += 1
             continue
         errors.append(
@@ -186,7 +224,11 @@ def validate_command(schema_path: Path, xml_path: Path, unsigned_structure: bool
             "code": "FISCAL_XML_PRE_SIGN_SIGNATURE_EXPECTATION_FAILED",
             "message": "Official v4.4 XSD must report exactly one missing root signature.",
         })
-    if unsigned_structure and not errors:
+    # MR confirms an external invoice. The connector reconciles amounts with
+    # both originals before serialization. Only sales have lines and a summary.
+    if unsigned_structure and not errors and xml_resource.root.tag != (
+        "{https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/mensajeReceptor}MensajeReceptor"
+    ):
         try:
             errors.extend(fiscal_amount_errors(xml_resource.root))
         except (ValueError, ArithmeticError, AttributeError, TypeError):
@@ -221,7 +263,7 @@ def main() -> None:
         if command == "compile":
             compile_command(schema_path)
         else:
-            xml_path = assert_local_file(sys.argv[3], "xml")
+            xml_path = None if sys.argv[3] == "-" else assert_local_file(sys.argv[3], "xml")
             validate_command(schema_path, xml_path, command == "validate-unsigned")
     except Exception as error:
         if xmlschema is not None and isinstance(error, xmlschema.XMLSchemaException):

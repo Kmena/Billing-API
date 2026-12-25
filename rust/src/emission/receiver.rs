@@ -35,6 +35,37 @@ async fn remember(db: &mut PgConnection, scope: &Scope<'_>, key: Uuid, id: Uuid)
     Ok(())
 }
 
+pub(super) fn check_fields(body: &Value) -> Result<()> {
+    if body.get("reason").is_some() || body["decision"] != "ACCEPT" {
+        let reason = body["reason"].as_str().unwrap_or("");
+        if !(5..=160).contains(&reason.trim().chars().count()) || reason.chars().count() > 160 {
+            return Err(Denied::new(422, "INVALID_REASON"));
+        }
+    }
+    if let Some(condition) = body.get("taxCondition") {
+        require(
+            matches!(condition.as_str(), Some("01" | "02" | "03" | "04" | "05")),
+            "INVALID_MR_FIELD",
+        )?;
+    }
+    if body.get("activityCode").is_some() {
+        require(
+            body["taxCondition"] != "05" && digits(text(body, "activityCode")?, 6),
+            "INVALID_MR_FIELD",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_amounts(body: &Value, tax: i128, total: i128) -> Result<()> {
+    for (name, max) in [("taxToCredit", tax), ("applicableExpense", total)] {
+        if let Some(value) = body.get(name) {
+            require(payload::units(value)? <= max, "INVALID_MR_AMOUNT")?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn create(
     db: &mut PgConnection,
     scope: &Scope<'_>,
@@ -71,24 +102,9 @@ pub async fn create(
     )?;
     let auth = text(body, "authorizationId")?;
     let decision = text(body, "decision")?;
-    if body.get("reason").is_some() || decision != "ACCEPT" {
-        let len = body["reason"].as_str().unwrap_or("").trim().chars().count();
-        if !(5..=160).contains(&len) {
-            return Err(Denied::new(422, "INVALID_REASON"));
-        }
-    }
+    check_fields(body)?;
     if body.get("previousOperationId").is_some() {
         return Err(conflict("RECEIVER_CORRECTION_BLOCKED"));
-    }
-    for (field, n) in [("activityCode", 6), ("taxCondition", 2)] {
-        if body.get(field).is_some() {
-            require(digits(text(body, field)?, n), "INVALID_MR_FIELD")?;
-        }
-    }
-    for name in ["taxToCredit", "applicableExpense"] {
-        if let Some(value) = body.get(name) {
-            payload::units(value)?;
-        }
     }
     let acceptance = decode(body, "invoiceAcceptanceXmlBase64")?;
     if !access::invoice_xml_allowed(invoice_xml) || !access::invoice_xml_allowed(&acceptance) {
@@ -103,6 +119,11 @@ pub async fn create(
         .await?
         .ok_or_else(|| Denied::new(422, "INVALID_INVOICE_EVIDENCE"))?;
     let invoice: &str = row.try_get("invoice_key")?;
+    check_amounts(
+        body,
+        payload::units(&json!(row.try_get::<&str, _>("tax")?))?,
+        payload::units(&json!(row.try_get::<&str, _>("total")?))?,
+    )?;
     if let Some((id,stored))=sqlx::query_as::<_,(Uuid,String)>("SELECT id,request_hash FROM receiver_messages
         WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND invoice_key=$4 FOR UPDATE")
         .bind(scope.tenant).bind(scope.company()).bind(scope.env()).bind(invoice).fetch_optional(&mut *db).await?{

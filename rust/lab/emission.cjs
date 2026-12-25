@@ -26,7 +26,7 @@ const tenantId = '11111111-0000-4000-a000-000000000001';
 const companyId = 'aaaaaaaa-0000-4000-a000-000000000001';
 const input = fromRoot('class-transformer').plainToInstance(CreateFiscalDocumentDto, {
   receiver: {
-    name: 'QX',
+    name: 'QX Laboratorio',
     identificationType: '02',
     identificationNumber: '3101000002',
     email: 'qx@example.invalid',
@@ -207,6 +207,7 @@ async function seed(lab) {
     const historical = await prisma.fiscalDocument.findUniqueOrThrow({ where: { id: old.id } });
     return {
       QX_BODY: JSON.stringify(input),
+      QX_XML_ORDERS: JSON.stringify(optionalOrders()),
       QX_VB: JSON.stringify(orders.vb),
       QX_VC: JSON.stringify(orders.vc),
       QX_ID: old.id,
@@ -391,9 +392,206 @@ async function map(db) {
   );
 }
 
-async function review(lab) {
+function optionalOrders() {
+  const location = { provincia: 1, canton: '01', distrito: '02', otrasSenas: 'Entrada de prueba' };
+  const cases = {
+    'vc-barrio-number': { ...location, barrio: 12345 },
+    'vc-barrio-short-number': { ...location, barrio: 12 },
+    'vc-trade-number': { tradeName: 2026 },
+    'vc-trade-short-number': { tradeName: 1 },
+    'vc-barrio-string': { ...location, barrio: '12345' },
+    'vc-barrio-short-string': { ...location, barrio: '12' },
+    'vc-trade-string': { tradeName: '2026' },
+    'vc-trade-short-string': { tradeName: '1' },
+    'vc-barrio-absent': { ...location },
+    'vc-barrio-null': { ...location, barrio: null },
+    'vc-barrio-empty': { ...location, barrio: '' },
+    'vc-trade-absent': {},
+    'vc-trade-null': { tradeName: null },
+    'vc-trade-empty': { tradeName: '' },
+    'vc-both': { ...location, barrio: '00123', tradeName: 'Café & Sol' },
+  };
+  return Object.fromEntries(
+    Object.entries(cases).map(([key, fields]) => [
+      key,
+      {
+        receiver: {
+          name: 'Receptor de prueba',
+          identificationNumber: '3101000001',
+          identificationType: '02',
+          email: 'compra@example.invalid',
+          ...fields,
+        },
+        currency: 'CRC',
+        saleCondition: '01',
+        paymentMethod: '01',
+        lines: [
+          {
+            lineNumber: 1,
+            cabysCode: '0313100000100',
+            description: 'Venta a cero por ciento',
+            quantity: '1',
+            unitPrice: '125',
+            unitMeasure: 'Unid',
+            taxCode: '01',
+            taxRateCode: '10',
+            taxRate: '0',
+            taxAmount: '0',
+          },
+        ],
+      },
+    ]),
+  );
+}
+
+function checkOptionalParty(party, receiver) {
+  const trade = String(receiver.tradeName ?? '').replaceAll('&', '&amp;');
+  const barrio = String(receiver.barrio ?? '');
+  const commercial = trade ? '<NombreComercial>' + trade + '</NombreComercial>' : '';
+  const address = barrio ? '<Barrio>' + barrio + '</Barrio>' : '';
+  const location = receiver.provincia
+    ? '<Ubicacion><Provincia>1</Provincia><Canton>01</Canton><Distrito>02</Distrito>' +
+      address +
+      '<OtrasSenas>Entrada de prueba</OtrasSenas></Ubicacion>'
+    : '';
+  assert.equal(
+    party,
+    '<Nombre>Receptor de prueba</Nombre><Identificacion><Tipo>02</Tipo><Numero>3101000001</Numero></Identificacion>' +
+      commercial +
+      location +
+      '<CorreoElectronico>compra@example.invalid</CorreoElectronico>',
+  );
+}
+
+// Keep one network-isolated container. The official CLI still runs in a
+// fresh process per payload, including the three extra-child cases.
+function validateReferences(cases) {
+  const result = require('node:child_process').spawnSync(
+    'docker',
+    [
+      'run',
+      '--rm',
+      '-i',
+      '--network',
+      'none',
+      '-v',
+      path.resolve(__dirname, 'receiver_cases.py') + ':/cases.py:ro',
+      'qx-billing-rust:05',
+      'python3',
+      '-I',
+      '/cases.py',
+    ],
+    { input: JSON.stringify(cases.map((test) => test.xml)), encoding: 'utf8', timeout: 120000 },
+  );
+  assert.equal(result.status, 0);
+  const outcomes = JSON.parse(result.stdout);
+  assert.equal(outcomes.length, cases.length);
+  for (const [index, { key, valid }] of cases.entries()) {
+    const { status, verdict } = outcomes[index];
+    assert.equal(status, valid ? 0 : 1);
+    assert.equal(verdict.valid, valid);
+    if (valid) assert.deepEqual(verdict.errors, []);
+    else assert.equal(verdict.errors[0].code, 'FISCAL_XML_VALIDATION_FAILED');
+    console.log(key, 'XSD', status, verdict.valid, verdict.errors[0]?.code ?? 'OK');
+  }
+}
+
+async function receiverVariants(prisma, serializer, log) {
+  const variants = new Map([
+    ['vb-name', { legalName: 'Sociedad de Prueba' }],
+    ['vb-activity', { economicActivity: 123456 }],
+    ['vb-address', { provincia: 1, canton: '01', distrito: '02', otrasSenas: 'Entrada de prueba' }],
+  ]);
+  const orders = new Map(Object.entries(optionalOrders()));
+  const checks = [];
+  const service = FiscalDocumentService.prototype;
+  for (const email of [undefined, null, '', 12345]) {
+    const receiver = { ...input.receiver, email };
+    if (email === undefined) delete receiver.email;
+    assert.throws(
+      () => service.validateReceiver({ receiver, type: 'INVOICE' }),
+      (err) => err.getResponse().code === 'INVOICE_RECEIVER_EMAIL_REQUIRED',
+    );
+  }
+  for (const [, group, id, digest] of log.matchAll(
+    /(VB|VC)44 ([a-f0-9-]{36}) ([a-f0-9]{64}|FISCAL_XML_VALIDATION_FAILED)/g,
+  )) {
+    const doc = await prisma.fiscalDocument.findUniqueOrThrow({ where: { id } });
+    const key = doc.idempotencyKey;
+    const vb = group === 'VB';
+    const order = vb
+      ? {
+          ...JSON.parse(JSON.stringify(input)),
+          receiver: { ...input.receiver, name: 'Receptor de prueba', ...variants.get(key) },
+        }
+      : orders.get(key);
+    assert((vb ? variants : orders).delete(key));
+    const { receiver } = order;
+    assert.deepEqual(doc.receiverSnapshot, receiver);
+    const dto = fromRoot('class-transformer').plainToInstance(CreateFiscalDocumentDto, order);
+    const errors = fromRoot('class-validator').validateSync(dto, {
+      whitelist: true,
+      forbidNonWhitelisted: true,
+    });
+    assert.equal(errors.length, 0);
+    service.validateReceiver({ receiver: dto.receiver, type: 'INVOICE' });
+    assert.deepEqual(dto.receiver, doc.receiverSnapshot);
+    const { xml } = serializer.serialize(doc);
+    const expected = require('node:crypto').createHash('sha256').update(xml).digest('hex');
+    const party = xml.match(/<Receptor>(.*?)<\/Receptor>/)[1];
+    const valid = !key.includes('-short-');
+    if (vb) {
+      assert(party.includes('<Nombre>' + (receiver.legalName ?? receiver.name) + '</Nombre>'));
+      assert.equal(
+        xml.includes('<CodigoActividadReceptor>123456</CodigoActividadReceptor>'),
+        key === 'vb-activity',
+      );
+      assert.equal(
+        party.includes(
+          '<Ubicacion><Provincia>1</Provincia><Canton>01</Canton><Distrito>02</Distrito><OtrasSenas>Entrada de prueba</OtrasSenas></Ubicacion>',
+        ),
+        key === 'vb-address',
+      );
+    } else checkOptionalParty(party, receiver);
+    console.log(key, 'DTO, service, snapshot OK, STAG', expected, 'Rust', digest);
+    assert.equal(digest, valid ? expected : 'FISCAL_XML_VALIDATION_FAILED');
+    checks.push({ key, xml, valid });
+    if (vb)
+      checks.push({
+        key: key + '-extra',
+        xml: xml.replace('</FacturaElectronica>', '<Otro/></FacturaElectronica>'),
+        valid: false,
+      });
+  }
+  assert.equal(variants.size, 0);
+  assert.equal(orders.size, 0);
+  assert.equal(checks.length, 21);
+  validateReferences(checks);
+}
+
+async function review(lab, log) {
   const prisma = client(lab);
   try {
+    const { HaciendaV44XmlSerializerAdapter } = fromRoot(
+      prefix + 'infrastructure/xml/hacienda-v44-xml-serializer.adapter',
+    );
+    const serializer = new HaciendaV44XmlSerializerAdapter();
+    const hashes = [...log.matchAll(/XML44 ([a-f0-9-]{36}) ([a-f0-9]{64})/g)];
+    assert.equal(new Set(hashes.map((r) => r[1])).size, 5);
+    for (const [, id, digest] of hashes) {
+      const doc = await prisma.fiscalDocument.findUniqueOrThrow({ where: { id } });
+      const { xml } = serializer.serialize(doc);
+      assert.equal(require('node:crypto').createHash('sha256').update(xml).digest('hex'), digest);
+      if (doc.idempotencyKey === 'mixed') {
+        const line = { ...doc.lines[2], quantity: '1', unitPrice: '0.00001' };
+        assert.throws(
+          () => serializer.serialize({ ...doc, lines: [line] }),
+          /FISCAL_XML_UNSUPPORTED_ZERO_TAX_TREATMENT/,
+        );
+      }
+    }
+    console.log('05 A/B matched STAG XML bytes for 5 documents and blocked positive-base zero IVA');
+    await receiverVariants(prisma, serializer, log);
     const sale = await prisma.fiscalDocument.findFirstOrThrow({
       where: { tenantId, companyId, idempotencyKey: 'sale', type: 'INVOICE' },
     });

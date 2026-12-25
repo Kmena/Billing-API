@@ -61,7 +61,7 @@ Para una nueva orden, la biblioteca informa `readyToIssue`, `reasonCodes`, `warn
 
 El [router de emisión](src/emission/http.rs) se prueba en memoria con Axum y PostgreSQL real. Es independiente del proceso y el proxy de lectura. Las escrituras quedan en SANDBOX y las notas requieren la característica `lab`. Ninguna ruta de creación está publicada. No hay llamadas a Hacienda.
 
-Desde la raíz del worktree y con las mismas condiciones de aislamiento de 02, ejecutar la prueba siguiente. La primera ejecución de Cargo tras incorporar las dependencias de 04 requiere `cargo check --locked` para poblar el volumen local. A partir de entonces el laboratorio usa `--offline`.
+Desde la raíz del worktree y con las mismas condiciones de aislamiento de 02, ejecutar la prueba siguiente. Construir antes la imagen de la sección 05 para incluir la validación XML. La primera ejecución de Cargo tras incorporar las dependencias de 04 requiere `cargo check --locked` para poblar el volumen local. A partir de entonces el laboratorio usa `--offline`.
 
 ```powershell
 if ($env:DATABASE_URL -or $env:QX_ADMIN_PASSWORD) { throw 'Usar sesión sin conexiones heredadas' }
@@ -91,6 +91,31 @@ El esquema conserva las 32 tablas de STAG, incluido el tipo `FiscalDocumentType`
 El laboratorio contrasta filas completas de `prisma.fiscalSequence.findMany({where:{tenantId,companyId,environment}})` con SQL antes de migrar, tras migrar y después de las operaciones y la repetición final. Utiliza notificaciones locales de PostgreSQL para pausar al escritor en cada control. La muestra contiene 11 series en `fiscal_sequences` y 9 en `receiver_sequences` (tres por punto habilitado). Compara sin exclusiones los conteos y las huellas de las 32 tablas originales, y las 38 tablas en las repeticiones. Las seis adicionales son las series MR, los mensajes, sus claves, trabajos, intentos y el registro de migraciones SQLx.
 
 La vista [fiscal_sequence_review](migrations/0403_reconciliation.sql) concilia ambos grupos de series. Detener la transferencia si `SELECT * FROM fiscal_sequence_review WHERE reconciled IS NOT TRUE` devuelve filas. Las migraciones no reinician la numeración ni toman control de trabajos previos. Los trabajos históricos se mantienen bajo su responsable, incluso si existe una solicitud sin trabajo. No se modifica pg-boss.
+
+## 05 · XML sin firma
+
+[La función interna de preparación](src/emission/xml/mod.rs) recibe el pool, las cabeceras de autenticación, empresa y ambiente, tipo e ID de la orden de 04. Solo opera en SANDBOX y mantiene las notas detrás de la opción `lab`. Revalida ámbito, permiso de escritura, configuración del punto y certificado en una misma transacción de lectura y auditoría. No consume números ni modifica trabajos. Devuelve los bytes sin firma en memoria únicamente tras la validación. La firma, el almacenamiento de artefactos y las rutas públicas de preparación quedan fuera de este ensayo.
+
+En FE, NC y ND los importes se recalculan en enteros de cinco decimales y se cotejan con los totales almacenados. Las cantidades deben poder representarse con tres decimales exactos. El IVA 01/10 conserva la base, impuesto y desglose a cero. La tarifa 08 con base cero permanece gravada. Con base positiva e impuesto que redondea a cero se conserva el bloqueo del clasificador de STAG. La tarifa 01/01 se reconoce en la preparación de datos históricos, separada de las altas v1.
+
+El MR usa la fecha de confirmación guardada, el consecutivo del comprador y la clave del proveedor. Coteja la orden con su huella, la FE y la respuesta de Hacienda. Verifica receptor, emisor, decisión, motivo e importes. Conserva el total original aun en la aceptación parcial. Los XML entrantes de la muestra permiten verificar esa correspondencia. La validación XSD de esta etapa se aplica al XML generado por el conector.
+
+La [imagen del laboratorio](../scripts/qq05-rust.Dockerfile) deriva de `qx-billing-rust:02`. Instala los dos paquetes de Python fijados por la referencia. Copia únicamente el validador, el manifiesto y los XSD. Reconstruye la ruta relativa de XMLDSig y normaliza sus saltos de línea a los del archivo versionado. El [validador](../src/modules/fiscal-documents/infrastructure/xml/xsd11/xmlschema-validator.py) recibe el XML por stdin, verifica las huellas locales y exige como única ausencia la firma de la raíz. Los errores XSD son locales. Un motor ausente, un esquema alterado o un tiempo de espera agotado se informan como errores técnicos 503. Se limita la concurrencia a dos procesos, con diez segundos y 64 KiB de salida por validación. No se heredan credenciales del proceso padre.
+
+Desde el worktree, una vez preparada la imagen y los volúmenes de 02, ejecutar en orden. La compilación de la imagen puede requerir acceso al índice Python. Las comprobaciones XSD se ejecutan sin depender de la red.
+
+```powershell
+docker build -t qx-billing-rust:05 -f scripts/qq05-rust.Dockerfile .
+docker run --rm --network none -v "$((Resolve-Path rust).Path):/src:ro" -v qx-billing-cargo:/usr/local/cargo -v qx-billing-target:/target -w /src -e CARGO_TARGET_DIR=/target qx-billing-rust:05 cargo test --features lab --lib --release --offline --locked
+if ($env:DATABASE_URL -or $env:QX_ADMIN_PASSWORD) { throw 'Conexiones heredadas' }
+node --env-file=.env.qubix.local rust/lab/issuer.cjs emission
+```
+
+[La integración](tests/xml/mod.rs) comprueba XSD, errores locales, líneas y resúmenes. [El control Node](lab/emission.cjs) vuelve a serializar cinco documentos y [las variantes del receptor](tests/xml/variants.rs) con STAG. Compara las huellas SHA-256 del XML completo de cada par válido. Prisma se ejecuta solo en el control de referencia.
+
+En el receptor v1, `name` sigue siendo obligatorio aunque se haya declarado `legalName` para el XML. La FE exige un correo de texto. La actividad opcional, los códigos de ubicación, el barrio y el nombre comercial admiten números o texto. Se conservan los ceros iniciales del texto y los tipos de la orden almacenada. Una ubicación parcial bloquea la preparación.
+
+El laboratorio comprueba el DTO, el servicio y la fila persistida. Para las tres variantes de nombre, actividad y provincia comprueba también que agregar un hijo antes del cierre de la raíz produce un error. Otras quince facturas cubren presencia, ausencia y longitud de Barrio y NombreComercial. El [control de referencia sin red](lab/receiver_cases.py) ejecuta el mismo validador instalado en un proceso nuevo por XML. Un valor demasiado corto bloquea localmente la preparación con 422.
 
 ## Evidencia del piloto de lectura
 

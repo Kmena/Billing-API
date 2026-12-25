@@ -17,7 +17,7 @@ rand = "0.8"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "json", "runtime-tokio", "uuid", "migrate"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "process", "io-util"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

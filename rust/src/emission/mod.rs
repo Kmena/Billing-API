@@ -3,6 +3,7 @@ mod document;
 mod http;
 mod payload;
 mod receiver;
+pub mod xml;
 use crate::{
     access::{self, Allowed, Denied, Environment, EnvironmentSecrets, Event, Operation, Target},
     auth,

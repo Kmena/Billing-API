@@ -1,6 +1,7 @@
 #![cfg(feature = "lab")]
 mod common;
 mod evidence;
+mod xml;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
@@ -467,6 +468,7 @@ async fn emission() {
     assert_ne!(separate["id"], doc["id"]);
     assert_eq!(separate["sequenceValue"], "7");
     review(&db, B, "INVOICE", (Some(7), Some(7), 8, true)).await;
+    xml::check(&db, &rotated, &wrong, &sale).await;
     let populated = snapshot(&db).await;
     migrate(&db).await.unwrap();
     evidence.verify(&db, "populated migration replay").await;
@@ -1004,7 +1006,14 @@ async fn messages(db: &PgPool, independent: &PgPool, authorized: &App, wrong: &A
     );
     for (n, decision, code) in [(2, "PARTIAL", "06"), (3, "REJECT", "07")] {
         let key = Uuid::new_v4().to_string();
-        let order = message(decision, n);
+        let mut order = message(decision, n);
+        if n == 2 {
+            order["activityCode"] = json!("123456");
+            order["taxCondition"] = json!("02");
+            order["taxToCredit"] = json!("10.12345");
+            order["applicableExpense"] = json!("90.50000");
+            order["reason"] = json!("Entrega parcial de azúcar & café");
+        }
         let msg = expect(request(db, authorized, route, &key, &order).await, 202);
         assert_eq!(msg["receiverSequence"], format!("00100001{code}0000000001"));
         assert_eq!(msg["decision"], decision);

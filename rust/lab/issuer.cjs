@@ -46,7 +46,7 @@ disposable(async (lab) => {
           '-w',
           '/src',
           ...Object.keys(values).flatMap((name) => ['-e', name]),
-          'qx-billing-rust:02',
+          emission ? 'qx-billing-rust:05' : 'qx-billing-rust:02',
           'cargo',
           'test',
           '--release',
@@ -74,7 +74,7 @@ disposable(async (lab) => {
   console.log(log.replace(/detail: Some\(.*\), hint:/g, 'detail: [redacted], hint:').trim());
   assert.equal(result.status, 0);
   assert(log.includes('1 passed'));
-  if (emission) await emission.review(lab);
+  if (emission) await emission.review(lab, log);
 }).catch((err) => {
   console.error('Issuer validation failed', err.name, err.code || '');
   process.exitCode = 1;

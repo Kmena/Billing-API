@@ -142,7 +142,7 @@ pub fn units(value: &Value) -> Result<i128> {
         .parse()
         .map_err(|_| bad("INVALID_LINE_AMOUNT"))
 }
-fn amount(value: i128) -> String {
+pub(super) fn amount(value: i128) -> String {
     format!("{}.{:05}", value / SCALE, value % SCALE)
 }
 fn normalize(value: &mut Value) -> Result<()> {
@@ -273,7 +273,13 @@ fn discount(line: &Value, gross: i128) -> Result<i128> {
     Ok(discount)
 }
 
-fn tax(line: &Value, base: i128) -> Result<i128> {
+fn tax(line: &Value, base: i128, snapshot: bool) -> Result<i128> {
+    require(
+        ["taxAmount", "taxCode", "taxRate", "taxRateCode"]
+            .iter()
+            .all(|name| line[*name].as_str().is_some_and(|v| !v.is_empty())),
+        "FISCAL_TAX_METADATA_REQUIRED",
+    )?;
     let tax = units(&line["taxAmount"])?;
     let rate = units(&line["taxRate"])?;
     let code = text(line, "taxCode")?;
@@ -287,11 +293,22 @@ fn tax(line: &Value, base: i128) -> Result<i128> {
             code == "01" && tax == 0 && rate == 0,
             "FISCAL_EXEMPT_TAX_INCONSISTENT",
         )?;
+    } else if snapshot && code == "01" && tariff == "01" {
+        // The reference serializer supports historical zero-rated lines.
+        // The v1 creation contract does not permit new orders at this rate.
+        require(tax == 0 && rate == 0, "FISCAL_XML_TAX_AMOUNT_RATE_MISMATCH")?;
     } else {
-        require(
-            tax != 0 || (code == "01" && tariff == "08" && base == 0),
-            "FISCAL_ZERO_TAX_AMOUNT_INCONSISTENT",
-        )?;
+        let expected = (base * rate + 50 * SCALE) / (100 * SCALE);
+        if tax == 0 {
+            require(
+                code == "01" && tariff == "08" && rate == 13 * SCALE,
+                "FISCAL_ZERO_TAX_TREATMENT_UNSUPPORTED",
+            )?;
+            require(expected == 0, "FISCAL_ZERO_TAX_AMOUNT_INCONSISTENT")?;
+            // The final STAG classifier rejects a positive base even when
+            // its IVA rounded to zero. Never move this line to TotalExento.
+            require(base == 0, "FISCAL_XML_UNSUPPORTED_ZERO_TAX_TREATMENT")?;
+        }
         if code == "01" {
             require(
                 match tariff {
@@ -303,7 +320,6 @@ fn tax(line: &Value, base: i128) -> Result<i128> {
                 "FISCAL_XML_TAX_AMOUNT_RATE_MISMATCH",
             )?;
         }
-        let expected = (base * rate + 50 * SCALE) / (100 * SCALE);
         require(
             tax == expected || tax == (expected + 500) / 1000 * 1000,
             "FISCAL_XML_TAX_AMOUNT_RATE_MISMATCH",
@@ -369,11 +385,40 @@ pub fn totals(body: &Value, invoice: bool) -> Result<Value> {
         }
         _ => return Err(bad("INVALID_SALE_CONDITION")),
     }
-    let lines = body["lines"]
+    let amounts = calculate(&body["lines"], invoice, false)?;
+    Ok(amounts.totals())
+}
+
+pub(super) struct Line<'a> {
+    pub fields: &'a Value,
+    pub gross: i128,
+    pub discount: i128,
+    pub tax: i128,
+}
+
+#[derive(Default)]
+pub(super) struct Amounts<'a> {
+    pub lines: Vec<Line<'a>>,
+    pub gross: i128,
+    pub discounts: i128,
+    pub taxes: i128,
+}
+impl Amounts<'_> {
+    pub fn total(&self) -> i128 {
+        self.gross - self.discounts + self.taxes
+    }
+    pub fn totals(&self) -> Value {
+        json!({"grossAmount":amount(self.gross),"discountAmount":amount(self.discounts),
+        "taxAmount":amount(self.taxes),"totalAmount":amount(self.total())})
+    }
+}
+
+pub(super) fn calculate(lines: &Value, invoice: bool, snapshot: bool) -> Result<Amounts<'_>> {
+    let lines = lines
         .as_array()
         .filter(|a| !a.is_empty())
         .ok_or_else(|| bad("FISCAL_DOCUMENT_LINES_REQUIRED"))?;
-    let (mut gross, mut discounts, mut taxes) = (0, 0, 0);
+    let mut sums = Amounts::default();
     for line in lines {
         only(line, &LINE)?;
         text(line, "description")?;
@@ -392,27 +437,32 @@ pub fn totals(body: &Value, invoice: bool) -> Result<Value> {
         if line.get("transactionType").is_some() {
             let t = text(line, "transactionType")?;
             require(
-                invoice
-                    && digits(t, 2)
-                    && ("01"..="13").contains(&t)
-                    && !(t == "07" && line["taxRateCode"] != "10"
-                        || t == "06" && line["taxRateCode"] == "10"),
+                invoice && digits(t, 2) && ("01"..="13").contains(&t),
                 "FISCAL_TRANSACTION_TYPE_INVALID",
+            )?;
+            require(
+                !(t == "07" && line["taxRateCode"] != "10"
+                    || t == "06" && line["taxRateCode"] == "10"),
+                "FISCAL_AFFILIATION_TREATMENT_MISMATCH",
             )?;
         }
         // Both factors are capped at 18 digits. Their product fits i128.
         let value = (units(&line["quantity"])? * units(&line["unitPrice"])? + SCALE / 2) / SCALE;
-        gross += value;
-        require(gross <= MAX, "INVALID_LINE_AMOUNT")?;
+        sums.gross += value;
+        require(sums.gross <= MAX, "INVALID_LINE_AMOUNT")?;
         let reduction = discount(line, value)?;
-        discounts += reduction;
-        taxes += tax(line, value - reduction)?;
-        require(gross - discounts + taxes <= MAX, "INVALID_LINE_AMOUNT")?;
+        sums.discounts += reduction;
+        let tax = tax(line, value - reduction, snapshot)?;
+        sums.taxes += tax;
+        require(sums.total() <= MAX, "INVALID_LINE_AMOUNT")?;
+        sums.lines.push(Line {
+            fields: line,
+            gross: value,
+            discount: reduction,
+            tax,
+        });
     }
-    Ok(
-        json!({"grossAmount":amount(gross),"discountAmount":amount(discounts),
-        "taxAmount":amount(taxes),"totalAmount":amount(gross-discounts+taxes)}),
-    )
+    Ok(sums)
 }
 
 #[cfg(test)]
