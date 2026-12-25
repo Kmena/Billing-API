@@ -55,7 +55,42 @@ Para una nueva orden, la biblioteca informa `readyToIssue`, `reasonCodes`, `warn
 
 - El proveedor `EnvironmentSecrets` consulta las referencias v1 de conexión y certificado exclusivamente dentro del ámbito y la huella esperados. El aprovisionamiento sigue a cargo de la aplicación existente. La extracción y verificación criptográfica del material de firma pertenecen a 06.
 - La identidad para MR se obtiene de la FE 4.4 original mediante XMLTABLE. Se admite XML UTF-8 de hasta 1 MiB con comentarios y secciones CDATA. Antes del análisis se bloquean NUL, DTD y declaraciones de entidades. El XML debe estar bien formado y contener un único receptor directo con tipo y número de identificación coincidentes. La capa fiscal debe comprobar por separado la firma, los datos y la aceptación de la factura. Los permisos de lectura y escritura de MR son independientes.
-- El esquema original carece de series 05, 06 y 07. `FISCAL_SEQUENCE_NOT_FOUND` bloquea cada tipo hasta que exista su serie. Solo en la prueba desechable se ensayan `RECEIVER_ACCEPT`, `RECEIVER_PARTIAL` y `RECEIVER_REJECT` como extensiones del enum. La migración de las series corresponde a 04.
+- El esquema original carece de series 05, 06 y 07. `FISCAL_SEQUENCE_NOT_FOUND` bloquea cada tipo hasta que exista su serie. El ensayo de 03 mantiene el control previo y el de 04 instala las tres series mediante migraciones.
+
+## Identidad transaccional · QQ 04
+
+El [router de emisión](src/emission/http.rs) se prueba en memoria con Axum y PostgreSQL real. Es independiente del proceso y el proxy de lectura. Las escrituras quedan en SANDBOX y las notas requieren la característica `lab`. Ninguna ruta de creación está publicada. No hay llamadas a Hacienda.
+
+Desde la raíz del worktree y con las mismas condiciones de aislamiento de 02, ejecutar la prueba siguiente. La primera ejecución de Cargo tras incorporar las dependencias de 04 requiere `cargo check --locked` para poblar el volumen local. A partir de entonces el laboratorio usa `--offline`.
+
+```powershell
+if ($env:DATABASE_URL -or $env:QX_ADMIN_PASSWORD) { throw 'Usar sesión sin conexiones heredadas' }
+node --env-file=.env.qubix.local rust/lab/issuer.cjs emission
+```
+
+El ejecutor crea su base y rol efímeros en Qx-Suite, instala las 34 migraciones de referencia y genera ventas sintéticas y una NC total con STAG. Después ejecuta el [ensayo SQLx](tests/emission.rs) en la imagen Rust de 02. Repite las órdenes históricas por HTTP con una credencial distinta y comprueba identidad, huellas y efectos SQL. El [contraste con STAG](lab/emission.cjs) vuelve a leer y repetir una FE creada por Rust. Prisma solo se utiliza en el proceso de control. El proceso Rust trabaja sin Prisma.
+
+### Contratos
+
+- Desde `D=/api/v1/companies/{companyId}/fiscal-documents/{environment}`, usar `POST D/invoices` o `POST /api/v1/invoices` con empresa y ambiente en el cuerpo. La clave obligatoria `Idempotency-Key` conserva el ámbito histórico de tenant, empresa y operación. El emisor y la fecha se toman del servidor. La serie del punto queda bloqueada hasta confirmar documento, reserva y auditoría. La consulta de una identidad ya emitida sigue requiriendo autorización aunque el certificado haya caducado.
+- Con `invoices:read`, usar `GET D/identity-by-idempotency` con `operation=fiscal-document.create.invoice`, `idempotencyKey` y `requestHash`, o `POST D/identity-by-fiscal-evidence` con la operación, la clave, `equivalenceContractVersion=fiscal-payload-equivalence.v1` y `fiscalPayload`. Una prueba no coincidente devuelve 404. La recuperación no asigna números. La evidencia decimal acepta hasta 13 dígitos enteros significativos y cinco fraccionarios. Los ceros iniciales se conservan para la huella de escritura y se omiten al comparar valores.
+- En `POST /api/v1/invoices`, el controlador público v1 valida el formato de `issuancePoint` y usa el punto predeterminado. En `POST D/invoices` el punto explícito participa en la huella y selecciona la serie.
+- `POST D/credit-notes` conserva la NC total de laboratorio. La huella incluye las líneas, el punto y los datos fiscales de la FE original. La ruta admite el motivo del DTO de STAG (`reason`) o el del servicio (`referenceReason`) y rechaza ambos juntos. `POST D/debit-notes` exige líneas explícitas. Ambas exigen una FE aceptada del mismo ámbito, referencia, motivo y evidencia de XML firmado verificado. Las reglas de correcciones parciales corresponden a 08.
+- `POST D/receiver-messages` conserva el XML de entrada y la respuesta en Base64 dentro de la orden protegida. Comprueba identidad del comprador, clave, identificaciones, aceptación e importes. Las decisiones 05/06/07 crean una identidad y una intención persistente de preparación sin ejecutar el trabajo. La consulta `GET D/receiver-messages/{operationId}` requiere permiso de lectura. No hay correcciones automáticas. Los XML sintéticos de entrada acreditan correspondencia de datos, sin validar firma ni XSD en esta etapa.
+
+### Esquema, conciliación y repetición
+
+Una serie inicial de STAG puede comenzar en un valor configurado con `last_assigned` nulo. Un último asignado positivo debe corresponder al mayor número registrado en el mismo ámbito. El esquema de origen no incluye un saldo de apertura acreditado independiente. Una serie sin respaldo detiene la transferencia y el POST de esa serie devuelve 409 sin modificar datos. La migración no completa ni corrige numeración a partir de los contadores.
+
+La [prueba de continuidad](tests/evidence/mod.rs) copia [un XML sintético de nueve bytes](tests/sample.xml) al almacenamiento temporal del contenedor desechable. Antes de migrar, tras migrar y en las repeticiones se consulta la referencia histórica, se lee el archivo y se cotejan su tamaño, SHA-256, documento, ámbito y certificado con los metadatos de artefacto, XML y envío. Se ensayan ausencia, alteración de igual tamaño, referencia rota y cambio de certificado. Al finalizar se elimina la copia temporal. El laboratorio no firma, valida XSD ni transmite.
+
+El [mapa físico](schema.md) vincula los campos de Prisma al catálogo de PostgreSQL. Incluye los tipos SQL, nulabilidad, valores por defecto, precisión, restricciones, índices y enumeraciones. El comando anterior lo comprueba con el esquema migrado. Solo para regenerarlo tras una revisión de esquema, añadir `--write-map`. El directorio de trabajo Rust es `/src`, que contiene [migrations](migrations). SQLx registra versión y huella en `_sqlx_migrations`. No ejecutar dos autoridades de migración a la vez.
+
+El esquema conserva las 32 tablas de STAG, incluido el tipo `FiscalDocumentType` que entiende su cliente Prisma. [0401](migrations/0401_receiver_series.sql) crea `receiver_sequences` con los tres tipos de MR restringidos por CHECK. La función `provision_receiver_sequences()` prepara los puntos activos de SANDBOX y se vuelve a ejecutar en cada llamada a `emission::migrate` para incorporar nuevos puntos. Las filas existentes conservan el contador. La reserva y la comprobación de acceso usan la tabla de la operación.
+
+El laboratorio contrasta filas completas de `prisma.fiscalSequence.findMany({where:{tenantId,companyId,environment}})` con SQL antes de migrar, tras migrar y después de las operaciones y la repetición final. Utiliza notificaciones locales de PostgreSQL para pausar al escritor en cada control. La muestra contiene 11 series en `fiscal_sequences` y 9 en `receiver_sequences` (tres por punto habilitado). Compara sin exclusiones los conteos y las huellas de las 32 tablas originales, y las 38 tablas en las repeticiones. Las seis adicionales son las series MR, los mensajes, sus claves, trabajos, intentos y el registro de migraciones SQLx.
+
+La vista [fiscal_sequence_review](migrations/0403_reconciliation.sql) concilia ambos grupos de series. Detener la transferencia si `SELECT * FROM fiscal_sequence_review WHERE reconciled IS NOT TRUE` devuelve filas. Las migraciones no reinician la numeración ni toman control de trabajos previos. Los trabajos históricos se mantienen bajo su responsable, incluso si existe una solicitud sin trabajo. No se modifica pg-boss.
 
 ## Evidencia del piloto de lectura
 

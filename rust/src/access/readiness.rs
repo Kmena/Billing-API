@@ -87,10 +87,12 @@ pub(super) async fn inspect(
     tenant: Uuid,
     target: Target,
     series: &str,
+    table: &'static str,
     secrets: &impl SecretProvider,
     event: &mut Event,
 ) -> Result<Value, sqlx::Error> {
-    let row = sqlx::query(include_str!("readiness.sql"))
+    let sql = include_str!("readiness.sql").replace("{sequence_table}", table);
+    let row = sqlx::query(&sql)
         .bind(target.company)
         .bind(tenant)
         .bind(target.environment.name())

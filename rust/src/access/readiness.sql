@@ -91,11 +91,13 @@ LEFT JOIN hacienda_connections h ON h.tenant_id = i.tenant_id AND h.company_id =
 LEFT JOIN fiscal_signing_certificates cert ON cert.tenant_id = i.tenant_id AND cert.company_id = i.id
     AND cert.environment::text = $3 AND cert.status = 'ACTIVE'
 LEFT JOIN fiscal_issuance_points pt ON pt.tenant_id = i.tenant_id AND pt.company_id = i.id
-    AND pt.environment::text = $3 AND pt.active AND pt.is_default
+    AND pt.environment::text = $3 AND pt.active
+    AND CASE WHEN nullif(current_setting('billing.point',true),'') IS NULL THEN pt.is_default
+        ELSE pt.id::text=current_setting('billing.point',true) END
 LEFT JOIN fiscal_branches b ON b.id = pt.branch_id AND b.tenant_id = i.tenant_id
     AND b.company_id = i.id AND b.environment = pt.environment AND b.active AND b.code = pt.branch_code
 LEFT JOIN fiscal_terminals t ON t.id = pt.terminal_id AND t.branch_id = b.id AND t.tenant_id = i.tenant_id
     AND t.company_id = i.id AND t.environment = pt.environment AND t.active AND t.code = pt.terminal_code
-LEFT JOIN fiscal_sequences s ON s.tenant_id = i.tenant_id AND s.company_id = i.id
+LEFT JOIN {sequence_table} s ON s.tenant_id = i.tenant_id AND s.company_id = i.id
     AND s.environment = pt.environment AND s.branch_code = pt.branch_code
     AND s.terminal_code = pt.terminal_code AND s.document_type::text = $4

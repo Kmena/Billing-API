@@ -16,7 +16,7 @@ pub enum Environment {
 }
 
 impl Environment {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Sandbox => "SANDBOX",
             Self::Production => "PRODUCTION",
@@ -49,12 +49,20 @@ pub enum Operation<'a> {
     ReadReceiverMessage,
     ReadInvoiceSubmission,
     ReadInvoiceArtifact,
+    ReadInvoiceIdentity,
 }
 
 impl Operation<'_> {
+    pub(crate) fn sequence_table(self) -> &'static str {
+        match self {
+            Self::Respond { .. } => "receiver_sequences",
+            _ => "fiscal_sequences",
+        }
+    }
+
     // Scope and sequence kind are chosen by the handler, never from a
     // caller-supplied permission string.
-    fn policy(self) -> (&'static str, &'static str, Option<&'static str>) {
+    pub(crate) fn policy(self) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
             Self::Invoice => ("invoice.create", "invoices:write", Some("INVOICE")),
             Self::CreditNote => (
@@ -75,6 +83,7 @@ impl Operation<'_> {
             Self::ReadReceiverMessage => ("receiver-message.read", "receiver-messages:read", None),
             Self::ReadInvoiceSubmission => ("invoice.submission.read", "invoices:write", None),
             Self::ReadInvoiceArtifact => ("invoice.artifact.read", "invoices:read", None),
+            Self::ReadInvoiceIdentity => ("invoice.identity.read", "invoices:read", None),
         }
     }
 }
@@ -94,7 +103,7 @@ pub struct Denied {
 }
 
 impl Denied {
-    fn new(status: u16, code: &str) -> Self {
+    pub(crate) fn new(status: u16, code: &str) -> Self {
         Self {
             status,
             code: code.to_owned(),
@@ -113,7 +122,7 @@ impl From<sqlx::Error> for Denied {
 // "<!". Skip their contents and processing instructions as complete spans
 // so their text cannot open or hide a declaration in the surrounding XML.
 // PostgreSQL still checks the document's well-formedness and receiver path.
-fn invoice_xml_allowed(mut xml: &str) -> bool {
+pub(crate) fn invoice_xml_allowed(mut xml: &str) -> bool {
     if xml.len() > 1_048_576 || xml.contains('\0') {
         return false;
     }
@@ -158,17 +167,26 @@ async fn receiver_matches(
         .await
 }
 
-struct Event {
+pub(crate) struct Event {
     id: Uuid,
-    actor: Option<Uuid>,
-    tenant: Option<Uuid>,
+    pub(crate) actor: Option<Uuid>,
+    pub(crate) tenant: Option<Uuid>,
     settings: Value,
 }
 
 /// Audit even denials. Never copy headers, XML, SQL errors, references or
 /// unverified identity claims into a security event.
 impl Event {
-    async fn record(
+    pub(crate) fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            actor: None,
+            tenant: None,
+            settings: Value::Null,
+        }
+    }
+
+    pub(crate) async fn record(
         &self,
         db: &mut PgConnection,
         target: Target,
@@ -212,33 +230,30 @@ pub async fn check(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *db)
         .await?;
-    let mut event = Event {
-        id: Uuid::new_v4(),
-        actor: None,
-        tenant: None,
-        settings: Value::Null,
-    };
+    let mut event = Event::new();
     let result = match key {
         Err(failure) => Err(Denied::new(failure.status().as_u16(), failure.code)),
-        Ok(key) => evaluate(&mut db, key, target, operation, secrets, &mut event).await,
+        Ok(key) => match authorize(&mut db, &key, target, operation, &mut event).await {
+            Ok(grant) => ready(&mut db, grant, target, operation, secrets, &mut event).await,
+            Err(err) => Err(err),
+        },
     };
     event.record(&mut db, target, operation, &result).await?;
     db.commit().await?;
     result
 }
 
-async fn evaluate(
+pub(crate) async fn authorize(
     db: &mut PgConnection,
-    key: auth::Key,
+    key: &auth::Key,
     target: Target,
     operation: Operation<'_>,
-    secrets: &impl SecretProvider,
     event: &mut Event,
 ) -> Result<Allowed, Denied> {
-    let (_, scope, series) = operation.policy();
+    let (_, scope, _) = operation.policy();
     let (tenant, code) = sqlx::query_as::<_, (Uuid, String)>(include_str!("scope.sql"))
         .bind(key.id)
-        .bind(key.hash)
+        .bind(&key.hash)
         .bind(target.company)
         .bind(target.environment.name())
         .bind(scope)
@@ -258,18 +273,41 @@ async fn evaluate(
     {
         return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
     }
+    Ok(Allowed {
+        tenant,
+        actor: key.id,
+        readiness: None,
+    })
+}
+
+pub(crate) async fn ready(
+    db: &mut PgConnection,
+    mut allowed: Allowed,
+    target: Target,
+    operation: Operation<'_>,
+    secrets: &impl SecretProvider,
+    event: &mut Event,
+) -> Result<Allowed, Denied> {
+    let tenant = allowed.tenant;
     if let Operation::Respond { invoice_xml, .. } = operation
         && !receiver_matches(db, target, tenant, invoice_xml).await?
     {
         return Err(Denied::new(422, "RECEIVER_MISMATCH"));
     }
-    let mut allowed = Allowed {
-        tenant,
-        actor: key.id,
-        readiness: None,
-    };
-    if let Some(series) = series {
-        let info = readiness::inspect(db, tenant, target, series, secrets, event).await?;
+    if let Some(series) = operation.policy().2 {
+        let mut table = operation.sequence_table();
+        // The 03 preflight also runs on an unmigrated STAG database. Its
+        // original enum has no receiver kinds, so MR remains blocked there.
+        if matches!(operation, Operation::Respond { .. })
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT to_regclass('public.receiver_sequences') IS NOT NULL",
+            )
+            .fetch_one(&mut *db)
+            .await?
+        {
+            table = "fiscal_sequences";
+        }
+        let info = readiness::inspect(db, tenant, target, series, table, secrets, event).await?;
         if info["readyToIssue"] != true {
             return Err(Denied {
                 status: 422,

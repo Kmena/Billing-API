@@ -1,5 +1,6 @@
 pub mod access;
 pub mod auth;
+pub mod emission;
 use axum::{
     Json,
     http::{HeaderValue, StatusCode},

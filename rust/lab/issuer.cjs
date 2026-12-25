@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
-const { spawnSync } = require('node:child_process');
+const { execFile } = require('node:child_process');
 const { disposable } = require('../../scripts/qq01/database.cjs');
 
 disposable(async (lab) => {
@@ -11,6 +11,8 @@ disposable(async (lab) => {
   assert.match(url.pathname, /^\/billing_p0_qx[a-f0-9]{12}_test$/);
   url.host = 'Qx-Suite:5432';
   const values = { QX_TEST_DB: url.href, QX_TEST_TOKEN: lab.BILLING_TEST_RUN_TOKEN };
+  const emission = process.argv[2] === 'emission' ? require('./emission.cjs') : null;
+  if (emission) Object.assign(values, await emission.seed(lab));
   for (const company of ['a', 'b']) {
     const id = company.repeat(8) + '-0000-4000-a000-000000000001';
     for (const env of ['sandbox', 'production']) {
@@ -26,37 +28,43 @@ disposable(async (lab) => {
       values[base + 'pin-' + 'a'.repeat(64)] = dummy();
     }
   }
-  const result = spawnSync(
-    'docker',
-    [
-      'run',
-      '--rm',
-      '--network',
-      'qubix-billing_default',
-      '-v',
-      path.resolve(__dirname, '..') + ':/src:ro',
-      '-v',
-      'qx-billing-cargo:/usr/local/cargo',
-      '-v',
-      'qx-billing-target:/target',
-      '-w',
-      '/src',
-      ...Object.keys(values).flatMap((name) => ['-e', name]),
-      'qx-billing-rust:02',
-      'cargo',
-      'test',
-      '--release',
-      '--offline',
-      '--locked',
-      '--features',
-      'lab',
-      '--test',
-      'issuer',
-      '--',
-      '--nocapture',
-    ],
-    { env: { ...process.env, ...values }, encoding: 'utf8', timeout: 180000 },
-  );
+  const run = () =>
+    new Promise((resolve) =>
+      execFile(
+        'docker',
+        [
+          'run',
+          '--rm',
+          '--network',
+          'qubix-billing_default',
+          '-v',
+          path.resolve(__dirname, '..') + ':/src:ro',
+          '-v',
+          'qx-billing-cargo:/usr/local/cargo',
+          '-v',
+          'qx-billing-target:/target',
+          '-w',
+          '/src',
+          ...Object.keys(values).flatMap((name) => ['-e', name]),
+          'qx-billing-rust:02',
+          'cargo',
+          'test',
+          '--release',
+          '--offline',
+          '--locked',
+          '--features',
+          'lab',
+          '--test',
+          emission ? 'emission' : 'issuer',
+          '--',
+          '--nocapture',
+        ],
+        { env: { ...process.env, ...values }, encoding: 'utf8', timeout: 180000 },
+        (error, stdout, stderr) =>
+          resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr }),
+      ),
+    );
+  const result = emission ? await emission.withSeries(lab, run) : await run();
   const log = (result.stdout || '') + (result.stderr || '');
   assert(
     !/bk_(test|live)_|postgresql:|argon2id|private-marker-|fiscal-certs\/|hacienda-conn\//i.test(
@@ -66,6 +74,7 @@ disposable(async (lab) => {
   console.log(log.replace(/detail: Some\(.*\), hint:/g, 'detail: [redacted], hint:').trim());
   assert.equal(result.status, 0);
   assert(log.includes('1 passed'));
+  if (emission) await emission.review(lab);
 }).catch((err) => {
   console.error('Issuer validation failed', err.name, err.code || '');
   process.exitCode = 1;
