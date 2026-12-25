@@ -103,10 +103,27 @@ async fn sale_review(
         202,
     );
     let id = doc.parse().unwrap();
-    sqlx::query("UPDATE fiscal_jobs j SET policy=j.policy||jsonb_build_object('TOKEN',1,'VALIDATE',1,'AGE',2),
+    // Quota tests require an actual provider attempt before review. A short
+    // age there could expire between TOKEN and the first VALIDATE claim.
+    // For the future POST, expire after validation but before Retry-After (10s).
+    let age = match key {
+        "ve-token" | "ve-validate" => 86400,
+        "ve-future" => 6,
+        _ => 2,
+    };
+    let configured = sqlx::query("UPDATE fiscal_jobs j SET policy=j.policy||jsonb_build_object('TOKEN',1,'VALIDATE',1,'AGE',$3::int),
         created_at=CASE WHEN $2 THEN now()-interval '20 seconds' ELSE j.created_at END
-        FROM fiscal_work w WHERE j.id=w.id AND w.document_id=$1").bind(id).bind(matches!(key,"ve-revoke"|"ve-ambiguous")).execute(db).await.unwrap();
+        FROM fiscal_work w WHERE j.id=w.id AND w.document_id=$1 AND j.lease_version=0
+        AND j.review_grants=0 AND j.review_until IS NULL")
+        .bind(id)
+        .bind(matches!(key, "ve-revoke" | "ve-ambiguous"))
+        .bind(age)
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(configured.rows_affected(), 1);
     let before = work(db, id, "result='REVIEW'").await;
+    deadlines::evidence(db, id, key).await;
     assert_eq!(before["posts"], 0);
     assert_eq!(before["reviews"], 1);
     assert_eq!(before["status"], "MANUAL_REVIEW_REQUIRED");
@@ -122,6 +139,12 @@ async fn sales(db: &PgPool, base: &str, actor: &App, requester: &App, sale: &Val
         let (id, route) = sale_review(db, base, actor, sale, key).await;
         let initial = state(db, id).await;
         assert_eq!(initial["cursor"]["phase"], kind);
+        if kind != "POST" {
+            let used = if kind == "TOKEN" { 1 } else { 2 };
+            assert_eq!(initial["cursor"]["last_code"], "ERROR_LIMIT");
+            assert_eq!(initial["attempts"], used);
+            assert_eq!(initial["calls"], used);
+        }
         let next = if kind == "POST" { "POST" } else { "VALIDATE" };
         let approved = grant(db, id, &route, requester, next).await;
         assert_eq!(approved["cursor"]["review_limits"]["TOKEN"], 2);

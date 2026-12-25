@@ -69,9 +69,13 @@ pub fn fields(order: &Value) -> Result<()> {
 }
 
 pub fn request(scope: &Scope, body: &Value) -> String {
-    let mut command = json!({"tenantId":scope.tenant.to_string(),"companyId":scope.company().to_string(),
-        "environment":scope.env(),"type":scope.kind()});
-    if matches!(scope.op, Operation::Invoice) {
+    request_for(scope.tenant, scope.target, scope.kind(), body)
+}
+
+pub(super) fn request_for(tenant: Uuid, target: Target, kind: &str, body: &Value) -> String {
+    let mut command = json!({"tenantId":tenant.to_string(),"companyId":target.company.to_string(),
+        "environment":target.environment.name(),"type":kind});
+    if kind == "INVOICE" {
         let mut input = project(body, &FIELDS);
         if let Some(lines) = input["lines"].as_array_mut() {
             for line in lines {

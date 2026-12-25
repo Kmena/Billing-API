@@ -268,6 +268,17 @@ pub(in crate::emission) async fn save_response(
     Ok(())
 }
 
+pub(in crate::emission) fn check_original(key: &str, digest: &str) -> Result<()> {
+    File::verified(key, digest, None).map(|_| ())
+}
+
+pub(in crate::emission) fn stored_response(value: &Value) -> Result<String> {
+    String::from_utf8(object(value)?.read()?)
+        .ok()
+        .filter(|xml| access::invoice_xml_allowed(xml))
+        .ok_or_else(|| conflict("FISCAL_RESPONSE_MISMATCH"))
+}
+
 fn object(value: &Value) -> Result<File> {
     Ok(File {
         key: text(value, "key")?.to_owned(),

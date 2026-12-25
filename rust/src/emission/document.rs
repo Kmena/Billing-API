@@ -13,7 +13,12 @@ fn clave(time: DateTime<Utc>, issuer: &str, number: &str, security: &str) -> Str
     )
 }
 
-async fn fetch(db: &mut PgConnection, scope: &Scope<'_>, id: Uuid, kind: &str) -> Result<Value> {
+pub(super) async fn fetch(
+    db: &mut PgConnection,
+    scope: &Scope<'_>,
+    id: Uuid,
+    kind: &str,
+) -> Result<Value> {
     sqlx::query_scalar(include_str!("document.sql"))
         .bind(id)
         .bind(scope.tenant)
@@ -131,18 +136,21 @@ async fn note_source(
         order,
         &[
             "sourceDocumentId",
+            "adjustment",
             "referenceCode",
+            "referenceCodeOther",
             "referenceReason",
             "lines",
         ],
     )?;
     let id = uuid(text(order, "sourceDocumentId")?)?;
-    let reason = text(order, "referenceReason")?;
+    let detail = order.get("referenceCodeOther");
     require(
-        (3..=180).contains(&reason.trim().encode_utf16().count())
-            && matches!(
+        (detail.is_none() || order.get("adjustment").is_some())
+            && adjustment::reference(
                 text(order, "referenceCode")?,
-                "01" | "02" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12" | "99"
+                detail,
+                text(order, "referenceReason")?,
             ),
         "CORRECTION_REFERENCE_INVALID",
     )?;
@@ -152,7 +160,7 @@ async fn note_source(
     if source.is_none() {
         return Err(Denied::new(404, "CORRECTION_SOURCE_NOT_FOUND"));
     }
-    if matches!(scope.op, Operation::CreditNote) {
+    if matches!(scope.op, Operation::CreditNote) && order.get("adjustment").is_none() {
         require(
             order.get("lines").is_none(),
             "CREDIT_NOTE_LINES_NOT_ALLOWED",
@@ -177,22 +185,37 @@ async fn note(
         .bind(id).bind(scope.tenant).bind(scope.company()).bind(scope.env()).fetch_optional(&mut *db).await?.is_none(){
         return Err(conflict("CORRECTION_SOURCE_XML_UNVERIFIED"));
     }
-    let lines = if matches!(scope.op, Operation::CreditNote) {
+    let explicit = order.get("adjustment").is_some();
+    if explicit {
+        adjustment::source(db, scope, id, &doc).await?;
+        adjustment::lines(scope.op, order, &doc, true)?;
+    }
+    if matches!(scope.op, Operation::CreditNote) && order["adjustment"] != "PARTIAL" {
+        // Keep the historical guard on issuing a full credit twice.
         if sqlx::query("SELECT id FROM fiscal_documents WHERE source_fiscal_document_id=$1 AND type='CREDIT_NOTE'")
             .bind(id).fetch_optional(&mut *db).await?.is_some(){return Err(conflict("CREDIT_NOTE_ALREADY_EXISTS"));}
+    }
+    let lines = if matches!(scope.op, Operation::CreditNote) && !explicit {
         &doc["lines"]
     } else {
         &order["lines"]
     };
+    if matches!(scope.op, Operation::CreditNote) {
+        let requested = payload::calculate(lines, false, false)?.total();
+        credit_limit::check(db, scope.tenant, scope.target, &doc, requested).await?;
+    }
     let body = json!({"receiver":doc["receiverSnapshot"],"currency":doc["currency"],"exchangeRate":doc["exchangeRate"],
         "saleCondition":doc["saleCondition"],"paymentMethod":doc["paymentMethod"],"creditTermDays":doc["creditTermDays"],
         "issuancePoint":{"branchCode":doc["branchCode"],"terminalCode":doc["terminalCode"]},"lines":lines});
-    Ok((
-        body,
-        id,
-        json!({"documentTypeCode":"01","clave":doc["clave"],"issueDate":doc["issueDate"],
-        "code":order["referenceCode"],"reason":order["referenceReason"]}),
-    ))
+    let mut reference = json!({"documentTypeCode":"01","clave":doc["clave"],"issueDate":doc["issueDate"],
+        "code":order["referenceCode"],"reason":order["referenceReason"]});
+    if explicit {
+        reference["adjustment"] = order["adjustment"].clone();
+        if let Some(detail) = order.get("referenceCodeOther") {
+            reference["codeOther"] = detail.clone();
+        }
+    }
+    Ok((body, id, reference))
 }
 
 pub async fn create(
@@ -223,7 +246,14 @@ pub async fn create(
             )?;
         }
     }
-    let (hash, credit_source) = if matches!(scope.op, Operation::CreditNote) {
+    let explicit = !invoice && order.get("adjustment").is_some();
+    if !invoice && std::env::var("BILLING_PROCESS").as_deref() == Ok("api") {
+        require(explicit, "ADJUSTMENT_REQUIRED")?;
+    }
+    if explicit {
+        adjustment::enabled(scope.target)?;
+    }
+    let (hash, credit_source) = if matches!(scope.op, Operation::CreditNote) && !explicit {
         let source = note_source(db, scope, order).await?;
         (
             payload::credit_request(scope, order, &source.1),
@@ -254,8 +284,11 @@ pub async fn create(
         (body, Some(id), Some(reference))
     };
     let totals = payload::totals(&body, invoice)?;
+    let now = reference_age::now(scope.target)?;
+    if let Some(reference) = &reference {
+        reference_age::check(text(reference, "issueDate")?, now)?;
+    }
     let number = scope.allocate(db, &body["issuancePoint"]).await?;
-    let now = Utc::now();
     let security = format!("{:08}", OsRng.gen_range(0..100_000_000));
     let fiscal_key = clave(
         now,
@@ -283,11 +316,14 @@ pub async fn create(
             VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7)")
             .bind(scope.tenant).bind(scope.company()).bind(id).bind(source).bind(scope.actor).bind(format!("{}.CREATED_LAB",scope.kind())).bind(hash).execute(&mut *db).await?;
     }
+    let created = fetch(db, scope, id, scope.kind()).await?;
+    if explicit {
+        // Reject invalid XML before committing the number or its reservation.
+        let kind = adjustment::kind(scope.op)?;
+        xml::validation::validate(kind, &xml::sale(&created, kind)?).await?;
+    }
     scope.audit(db, id).await?;
-    Ok((
-        StatusCode::CREATED,
-        fetch(db, scope, id, scope.kind()).await?,
-    ))
+    Ok((StatusCode::CREATED, created))
 }
 
 #[cfg(test)]

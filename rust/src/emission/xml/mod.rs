@@ -158,6 +158,15 @@ pub(super) struct Rendered {
     pub supplier: Option<Supplier>,
 }
 
+/// Re-render persisted sale snapshots to check the fingerprint that was
+/// validated before signing. Never sign or publish a second copy.
+pub(super) fn sale(doc: &Value, kind: Kind) -> Result<String> {
+    let mut xml = Xml::new(kind);
+    sales::append(&mut xml, doc, kind)?;
+    xml.close(kind.root());
+    Ok(xml.0)
+}
+
 pub(super) async fn render(
     tx: &mut PgConnection,
     allowed: Allowed,
@@ -216,6 +225,12 @@ pub(super) async fn render(
             fiscal_type,
         })
     } else {
+        if matches!(kind, Kind::CreditNote | Kind::DebitNote) {
+            reference_age::check(
+                text(&doc["referenceSnapshot"], "issueDate")?,
+                reference_age::now(target)?,
+            )?;
+        }
         sales::append(&mut xml, &doc, kind)?;
         None
     };

@@ -1,3 +1,4 @@
+mod adjustments;
 mod adoption;
 mod age;
 mod concurrency;
@@ -60,6 +61,7 @@ fn command(api: bool, single: bool) -> Command {
     process
 }
 async fn until(db: &PgPool, predicate: &str) {
+    let started = std::time::Instant::now();
     for _ in 0..250 {
         let ok: bool = sqlx::query_scalar(&format!(
             "SELECT EXISTS(SELECT FROM fiscal_work WHERE {predicate})"
@@ -72,15 +74,32 @@ async fn until(db: &PgPool, predicate: &str) {
         }
         sleep(Duration::from_millis(100)).await;
     }
-    type Snapshot = (String, String, String, Option<String>, Option<String>);
-    let rows: Vec<Snapshot> =
-        sqlx::query_as("SELECT kind,status,phase,result,last_code FROM fiscal_work")
-            .fetch_all(db)
-            .await
-            .unwrap();
-    panic!("timeout {predicate}, {rows:?}");
+    eprintln!(
+        "timeout after {:?}, predicate {predicate}",
+        started.elapsed()
+    );
+    let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object(
+        'job',w.id,'document',w.document_id,'kind',w.kind,'status',w.status,'phase',w.phase,
+        'result',w.result,'code',w.last_code,'due',w.run_at,'lease',w.lease_until,'now',clock_timestamp(),
+        'attempts',(SELECT jsonb_agg(jsonb_build_array(a.phase,a.phase_attempt,a.result,a.http_status,
+            a.started_at,a.finished_at) ORDER BY a.lease_version) FROM fiscal_attempts a WHERE a.job_id=w.id))
+        FROM fiscal_work w ORDER BY w.created_at DESC").fetch_all(db).await.unwrap();
+    for row in rows {
+        eprintln!("queue {row}");
+    }
+    panic!("timeout {predicate}");
 }
 async fn http(app: &App, method: &str, route: &str, body: &str) -> (u16, Value) {
+    keyed(
+        app,
+        method,
+        route,
+        body,
+        "77777777-0000-4000-a000-000000000001",
+    )
+    .await
+}
+async fn keyed(app: &App, method: &str, route: &str, body: &str, key: &str) -> (u16, Value) {
     let mut socket = TcpStream::connect("127.0.0.1:8080").await.unwrap();
     let api = app.headers.get("x-api-key").map_or(String::new(), |v| {
         format!("X-API-Key: {}\r\n", v.to_str().unwrap())
@@ -93,7 +112,7 @@ async fn http(app: &App, method: &str, route: &str, body: &str) -> (u16, Value) 
         });
     let correlation = Uuid::new_v4();
     let request = format!(
-        "{method} {route} HTTP/1.1\r\nHost: localhost\r\n{api}{reason}X-Correlation-Id: {correlation}\r\nIdempotency-Key: 77777777-0000-4000-a000-000000000001\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {route} HTTP/1.1\r\nHost: localhost\r\n{api}{reason}X-Correlation-Id: {correlation}\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = socket.write_all(request.as_bytes()).await;
@@ -104,7 +123,10 @@ async fn http(app: &App, method: &str, route: &str, body: &str) -> (u16, Value) 
     if code < 400 && route.starts_with("/api/v1/") {
         assert!(h.contains(&correlation.to_string()))
     }
-    (code, serde_json::from_str(data).unwrap_or_default())
+    (
+        code,
+        serde_json::from_str(data).unwrap_or_else(|_| json!(data)),
+    )
 }
 
 // Transparent fault injector. Count backend connections and withhold one
@@ -154,7 +176,10 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
                 .bind(id).bind(lease).fetch_one(&db).await.unwrap();
             let phase:&str=row.get("phase");
             let n:i32=row.get("phase_attempt");
-            let scenario:&str=row.get("scenario");
+            let scenario:&str=match row.get("scenario"){
+                "va-uncertain-hold"|"vf-reserve"=>"va-uncertain",
+                scenario=>scenario,
+            };
             let key:&str=row.get("clave");
             let seq:&str=row.get("sequence");
             let mr=matches!(scenario,"mr"|"ve-mr");
@@ -195,6 +220,10 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
                     assert!(payload["clave"]==key);
                     let xml=String::from_utf8(STANDARD.decode(payload["comprobanteXml"].as_str().unwrap()).unwrap()).unwrap();
                     assert!(xml.contains("SignatureValue")&&xml.contains(key)&&xml.contains(seq));
+                    if scenario=="rc-lines" {
+                        use sha2::{Digest,Sha256};
+                        assert_eq!(format!("{:x}",Sha256::digest(&xml)), row.get::<&str,_>("signed_digest"));
+                    }
                     assert!(payload["fecha"].as_str().is_some_and(|s|s.ends_with('Z')));
                     let (seller,buyer)=if mr {("3101000002","3101000001")}else{("3101000001","3101000002")};
                     assert!(payload["emisor"]["tipoIdentificacion"]=="02"&&payload["emisor"]["numeroIdentificacion"]==seller);
@@ -203,6 +232,7 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
                     match scenario{
                         "lost"=>{sleep(Duration::from_secs(8)).await;status(201)},
                         "mr"|"ve-mr"=>status(503),
+                        "va-uncertain"|"rd-review-nc"|"rd-review-nd"=>status(503),
                         "renew" if n==1=>status(401),
                         "review" | "vb-401" | "vb-process"=>status(401),
                         _=>(StatusCode::CREATED,[("location",format!("/recepcion/{key}"))]).into_response()
@@ -213,6 +243,7 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
                     assert!(path==expected);
                     match (scenario,n){
                         ("ve-mr",1..=2)=>return status(404),
+                        ("va-uncertain"|"rd-review-nc"|"rd-review-nd",1..=3)=>return status(404),
                         ("vd-throttle",1)=>return (StatusCode::TOO_MANY_REQUESTS,[("retry-after","10")]).into_response(),
                         ("lost",1)=>return (StatusCode::TOO_MANY_REQUESTS,[("retry-after","3")]).into_response(),
                         ("lost",2) | ("vc-reserved" | "vc-partial",_)=>return status(404),
@@ -227,7 +258,7 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
                         ("legacy",2)=>return Json(json!({"clave":key,"ind-estado":"procesando"})).into_response(),
                         _=>{}
                     }
-                    let reject=scenario=="legacy" && n>1;
+                    let reject=scenario=="legacy" && n>1 || matches!(scenario,"nd-reject"|"va-debit-reject"|"va-uncertain");
                     let xml=format!(r#"<MensajeHacienda xmlns="https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/mensajeHacienda"><Clave>{key}</Clave><Mensaje>{}</Mensaje>{}</MensajeHacienda>"#,if reject{3}else{1},if mr{format!("<NumeroConsecutivoReceptor>{seq}</NumeroConsecutivoReceptor>")}else{String::new()});
                     let mut response=json!({"clave":key,"ind-estado":if reject{"rechazado"}else{"aceptado"},"respuesta-xml":STANDARD.encode(xml)});
                     if mr && n!=1 {response["companyId"]=json!(A);response["consecutivoReceptor"]=json!(seq)}
@@ -270,6 +301,15 @@ pub async fn check(db: &PgPool, app: &App, wrong: &App, sale: &Value) {
     control(db, json!({"action":"start"})).await;
     control(db, json!({"action":"reload"})).await;
     let base = format!("/api/v1/companies/{A}/fiscal-documents/SANDBOX");
+    if env::var("BILLING_SIMULATED_ADJUSTMENTS").as_deref() == Ok("true") {
+        adjustments::verify(db, &base, app, wrong, sale).await;
+        adjustments::accumulated::verify(db, &base, app, wrong, sale, &mut api).await;
+        adjustments::reference::verify(db, &base, app, sale).await;
+        adjustments::debit_lines::verify(db, &base, app, sale).await;
+        adjustments::anniversary::verify(db, &base, app, sale, &mut api).await;
+        api.kill().await.unwrap();
+        return;
+    }
     let lost = prepare(db, app, sale, "lost").await;
     let route = format!("{base}/invoices/{lost}");
     let submit = format!("{route}/submit");

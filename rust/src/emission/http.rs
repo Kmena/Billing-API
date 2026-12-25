@@ -153,6 +153,11 @@ async fn create(
             }
             _ => return Err(missing()),
         };
+        if matches!(op, Operation::CreditNote | Operation::DebitNote)
+            && body.get("adjustment").is_some()
+        {
+            body["sourceDocumentId"] = json!(uuid(text(&body, "sourceDocumentId")?)?.to_string());
+        }
         execute(&pool, &headers, destination, op, &body, id).await
     }
     .await;

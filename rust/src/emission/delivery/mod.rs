@@ -89,7 +89,7 @@ async fn eligible(
     if !permitted(doc.target.company) || !matches!(doc.target.environment, Environment::Sandbox) {
         return Err(blocked());
     }
-    if doc.preparation_status(db).await? != "READY_TO_SUBMIT" {
+    if doc.preparation_status(db, submitting).await? != "READY_TO_SUBMIT" {
         return Err(blocked());
     }
     let signed = doc

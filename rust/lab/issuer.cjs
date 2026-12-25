@@ -11,7 +11,8 @@ disposable(async (lab) => {
   assert.match(url.pathname, /^\/billing_p0_qx[a-f0-9]{12}_test$/);
   url.host = 'Qx-Suite:5432';
   const values = { QX_TEST_DB: url.href, QX_TEST_TOKEN: lab.BILLING_TEST_RUN_TOKEN };
-  const queue = process.argv[2] === 'delivery' ? require('./delivery.cjs') : null;
+  const adjustments = process.argv[2] === 'adjustments';
+  const queue = adjustments || process.argv[2] === 'delivery' ? require('./delivery.cjs') : null;
   const emission = queue || process.argv[2] === 'emission' ? require('./emission.cjs') : null;
   if (emission) Object.assign(values, await emission.seed(lab), {
     NODE_ENV: 'test',
@@ -36,8 +37,11 @@ disposable(async (lab) => {
   }
   if (queue) Object.assign(values, {
     QX_DELIVERY: 'true', BILLING_STAG_ALLOWED_COMPANY_ID:'aaaaaaaa-0000-4000-a000-000000000001',
-    BILLING_QUEUE_LEASE:'4', BILLING_QUEUE_DELAY_MS:'150', BILLING_QUEUE_QUERY:'3', BILLING_QUEUE_TOKEN:'4',
+    // Delivery deliberately expires short leases. Corrections use the
+    // worker's ordinary thirty-second lease, including during XSD checks.
+    BILLING_QUEUE_LEASE:adjustments ? '30' : '4', BILLING_QUEUE_DELAY_MS:'150', BILLING_QUEUE_QUERY:'3', BILLING_QUEUE_TOKEN:'4',
     BILLING_SIMULATOR_PORT:'9751', SPEC10_SINGLE_STAG_POST:'true',
+    BILLING_SIMULATED_ADJUSTMENTS:String(adjustments),
   });
   const run = () =>
     new Promise((resolve) =>

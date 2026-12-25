@@ -3,7 +3,7 @@
 mod engine;
 mod evidence;
 mod preparation;
-pub(super) use evidence::save_response;
+pub(super) use evidence::{check_original, save_response, stored_response};
 pub(super) use storage::Publication;
 mod storage;
 use super::*;
@@ -213,7 +213,7 @@ pub(super) async fn authorized_sign(
         kind,
     };
     doc.lock(&mut tx).await?;
-    let status = doc.preparation_status(&mut tx).await?;
+    let status = doc.preparation_status(&mut tx, true).await?;
     if let Some(stored) = doc.existing(&mut tx).await? {
         doc.promote_verified_credit(&mut tx, status).await?;
         tx.commit().await?;
@@ -288,6 +288,7 @@ impl Document {
         let original = rendered.bytes;
         let prior = self.prior(db, &original).await?;
         xml::validation::validate(self.kind, &original).await?;
+        self.check_reference_age(db).await?;
         let output = engine::process(self.target, &fp, &company, Some(&original)).await?;
         let signed = text(&output, "signed")?;
         xml::validation::signed(self.kind, signed).await?;

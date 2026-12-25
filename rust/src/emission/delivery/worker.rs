@@ -259,6 +259,9 @@ impl Job {
                 body["consecutivoReceptor"] = json!(self.sequence)
             }
         }
+        if self.phase == "POST" {
+            self.doc.check_reference_age(&mut db).await?;
+        }
         // Last fence before I/O. The attempt and the lease already committed.
         let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM fiscal_work WHERE id=$1 AND owner_id=$2 AND lease_version=$3
             AND lease_until>clock_timestamp() AND result IS NULL AND status NOT IN ('ACCEPTED','REJECTED','SUPERSEDED','FINISHED')

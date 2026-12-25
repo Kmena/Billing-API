@@ -116,24 +116,36 @@ impl Drop for Publication {
 
 impl File {
     pub fn read(&self) -> Result<Vec<u8>> {
+        Self::verified(&self.key, &self.digest, Some(self.size))
+    }
+
+    // The v1 unsigned XML metadata records a key and hash but no size.
+    pub(in crate::emission) fn verified(
+        key: &str,
+        digest: &str,
+        size: Option<i32>,
+    ) -> Result<Vec<u8>> {
         let root = root()?;
-        if !(1..=16 * 1024 * 1024).contains(&self.size)
-            || !Path::new(&self.key)
+        let limit = size.unwrap_or(16 * 1024 * 1024);
+        if !(1..=16 * 1024 * 1024).contains(&limit)
+            || !Path::new(key)
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
         {
             return Err(unavailable());
         }
-        let path = root.join(&self.key);
+        let path = root.join(key);
         if fs::canonicalize(&path).map_err(|_| unavailable())? != path || !path.is_file() {
             return Err(unavailable());
         }
         let mut bytes = Vec::new();
         fs::File::open(path)
-            .and_then(|f| f.take(self.size as u64 + 1).read_to_end(&mut bytes))
+            .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
             .map_err(|_| unavailable())?;
-        if bytes.len() != self.size as usize
-            || format!("{:x}", Sha256::digest(&bytes)) != self.digest
+        if bytes.is_empty()
+            || bytes.len() > limit as usize
+            || size.is_some_and(|s| bytes.len() != s as usize)
+            || format!("{:x}", Sha256::digest(&bytes)) != digest
         {
             return Err(Denied::new(503, "FISCAL_ARTIFACT_INTEGRITY_FAILED"));
         }

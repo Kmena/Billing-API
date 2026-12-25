@@ -206,3 +206,73 @@ Antes del primer reclamo, transferir junto a cada orden una copia completa de la
 - [Cabeceras, métodos y comparación por campo](lab/checks.cjs). Se valida cada fecha de error y se normaliza solo esa marca temporal. El identificador de correlación es fijo en la comparación. El código SQL devuelve exclusivamente la proyección pública y vuelve a comprobar la autorización al obtener el documento. La empresa y el ambiente proceden de las relaciones en PostgreSQL. La comprobación adicional del ambiente en el recurso cubre la ausencia de ambiente en la ruta de lectura v1.
 - [Límites compartidos](proxy.inc) fijados antes de comparar. Para la sonda aislada se admiten dos XML sintéticos de 1 MiB cada uno, en Base64, con envoltura JSON hasta 3 MiB. El límite es del laboratorio, pendiente del contrato externo del MR. Un servidor desechable [independiente](lab/transport.conf) procesa el POST de prueba, guarda un trabajo ajeno a las tablas fiscales y pierde la respuesta. La recuperación se hace con la misma identidad. La sonda nunca se monta en el servidor de lectura. Esta comprobación mide el transporte, no acredita aún el trabajador fiscal de 07.
 - [Medidas](lab/measure.cjs) con los límites previos de [01](../scripts/qq01/fixtures.json). Mismas FE en la misma base durante toda la serie. Dos procesos nuevos por versión en orden Nest, Rust, Rust, Nest. Límites comunes de 2 CPU y 1 GiB, Nginx y cliente idénticos. Cuatro calentamientos y dos rondas de 20 GET por proceso con dos clientes. Percentiles por rango superior. Mediana de las cuatro rondas para cada métrica. Arranque desde la señal de inicio del proceso hasta la primera respuesta lista a través del proxy. Excluye creación de contenedores. CPU de proceso de usuario y sistema y RSS muestreada del servidor por `/proc/1/stat`, incluyendo todos los hilos. El cliente se mide aparte. Las cifras no se comparan directamente con Windows en 01, donde ts-node y el cliente compartían proceso.
+
+## 08 · NC y ND por orden expresa
+
+Desde `billing` ejecutar `node --env-file=.env.qubix.local rust/lab/issuer.cjs adjustments`. El ensayo crea su propio rol, base y certificados sintéticos en Qx-Suite. Usa la imagen Rust 06, Nginx y el proveedor de loopback de 07. La API y el worker requieren la compilación `lab`, `BILLING_SIMULATED_ADJUSTMENTS=true`, `NODE_ENV=test`, `USE_REAL_HACIENDA=false`, `EMAIL_USE_REAL=false`, SANDBOX y la empresa explícitamente permitida de 07. Una empresa protegida queda excluida. Sigue desactivado `CORRECTIVE_NOTES_STAG_ENABLED`. La referencia NestJS, el piloto de solo lectura y el laboratorio v2 conservan sus restricciones.
+
+Usar `D = /api/v1/companies/{companyId}/fiscal-documents/SANDBOX`. Enviar a `POST D/credit-notes` o `POST D/debit-notes` con `X-API-Key`, `Idempotency-Key` y JSON. Sustituir el ID del ejemplo por el de la FE aceptada de esa empresa. La orden puede ser una devolución parcial como esta.
+
+```json
+{
+  "sourceDocumentId": "00000000-0000-4000-a000-000000000001",
+  "adjustment": "PARTIAL",
+  "referenceCode": "02",
+  "referenceReason": "Ajuste de cantidad",
+  "lines": [{
+    "lineNumber": 1,
+    "cabysCode": "8313100000100",
+    "description": "Ajuste",
+    "unitMeasure": "Unid",
+    "quantity": "1",
+    "unitPrice": "400",
+    "taxAmount": "52",
+    "taxCode": "01",
+    "taxRateCode": "08",
+    "taxRate": "13"
+  }]
+}
+```
+
+| Recurso | adjustment | Verificación |
+|---|---|---|
+| credit-notes | TOTAL | Incluir todas las líneas en orden y cubrir exactamente la FE, con igualdad decimal. Omitir el atributo de FE `transactionType`. Se conserva el bloqueo de una segunda NC total. |
+| credit-notes | PARTIAL | Cada línea identifica el número, CABYS y unidad del original. Se admiten varias órdenes parciales con claves distintas. La aplicación establece las cantidades, los importes y el máximo comercial. |
+| debit-notes | INCREASE | Cada línea identifica por su número, CABYS y unidad una misma línea de la FE. No se permite repetir su número dentro de la ND. La aplicación decide la cantidad y el precio válidos del incremento, que pueden diferir de la FE. |
+
+El vínculo de la ND se comprueba al crear, preparar y admitir la orden y antes de transmitirla. Una discrepancia en el alta devuelve 400 `INVALID_ADJUSTMENT_LINE` sin reservar numeración. La consulta autorizada de un envío anterior conserva su identidad y evidencia firmada. No se infiere ninguna ND de un resultado de cobro o de Hacienda. [VC](tests/delivery/adjustments/debit_lines.rs) contrasta las líneas de la orden con el XML firmado que recibe el simulador.
+
+El código y el motivo siguen el contrato de referencia. Las cantidades son cadenas con hasta tres decimales, los importes admiten cinco. La empresa, el ambiente, el emisor, el receptor, la moneda, las condiciones y el punto se cotejan con los datos persistidos. La referencia guarda el tipo 01, la clave y la fecha de emisión. El [control de origen](src/emission/accepted.sql) exige una FE con envío aceptado, XML firmado verificado y huellas coincidentes con el perfil v4.4 de este ensayo. Se comprueba el XSD antes de confirmar la asignación. Un error revierte la operación. La misma clave por empresa y operación recupera el documento con 201, un cambio de contenido devuelve 409.
+
+Con el permiso `credit-notes:write` o `debit-notes:write` correspondiente, preparar mediante `POST /api/v1/fiscal-documents/{id}/prepare-xml` y solicitar el envío mediante `POST D/{recurso}/{id}/submit`. La preparación síncrona dispone de 60 s de espera en Nginx para dos comprobaciones XSD, firma y verificación independiente. Las otras rutas conservan 5 s y el proxy mantiene desactivado el reenvío. El 202 entrega la identidad del envío. Consultar `GET D/{recurso}/{id}/submission` y conciliar mediante `POST D/{recurso}/{id}/submission/reconcile` con las mismas reglas de 07. Usar el permiso de lectura específico `credit-notes:read` o `debit-notes:read` para `GET D/{recurso}/{id}/artifacts` y `GET D/{recurso}/{id}/artifacts/{artifactId}/download`.
+
+El [ensayo de ajustes](tests/delivery/adjustments.rs) usa dos FE originales, una NC total, dos parciales y dos ND. Compara identidades, XSD, firma, huellas, respuestas y cambios de tablas. Los resultados fiscales terminales no cambian la factura original ni crean otros documentos.
+
+### Código de referencia de NC y ND
+
+En cada orden, `referenceReason` expresa el motivo obligatorio. El contrato de líneas de venta admite los siguientes códigos para NC total, NC parcial y ND de incremento.
+
+| `referenceCode` | `referenceCodeOther` | Condición |
+|---|---|---|
+| 01, 02, 04, 05, 06, 07, 08 | Omitir el campo | Se conserva el formato de las órdenes anteriores. |
+| 99 | Texto obligatorio | Al menos 5 caracteres útiles y hasta 100 caracteres Unicode en la entrada completa. |
+
+Para contar el mínimo se excluyen los caracteres de la propiedad `Default_Ignorable_Code_Point` de Unicode 17, incluso intercalados, y después los espacios en ambos extremos. El [validador local](src/emission/adjustment.rs) usa los intervalos de esa propiedad sin consultar la red. El máximo incluye caracteres de formato, espacios y saltos de línea. Este conteo conserva el texto original en la orden, la huella y la firma.
+
+El texto de 99 se conserva íntegro en la huella y en `referenceSnapshot.codeOther`. El XML lo incluye una sola vez en `CodigoReferenciaOTRO`, entre `Codigo` y `Razon`. El motivo sigue siendo independiente. Un valor nulo o un campo improcedente da 400. Al cambiar solo el detalle y repetir la clave se obtiene 409.
+
+Este contrato carece de las modalidades financieras de NC (09), ND (10) y NC por exoneración posterior (12). Rechaza los tres códigos en ambas notas. Se conserva la recuperación autorizada de órdenes previas. El conector no completa ni vuelve a firmar referencias históricas incompletas. [VB](tests/delivery/adjustments/reference.rs) comprueba los casos por HTTP y lee las referencias del XML firmado.
+
+### Antigüedad de la factura de referencia
+
+La FE propia y aceptada se puede referenciar hasta su décimo aniversario inclusive, con la misma hora local de Costa Rica (UTC−06) y precisión de milisegundos, como en la base. Si la fecha de origen es el 29 de febrero, el aniversario en un año no bisiesto cae el 28 de febrero. Se suman 120 meses de calendario. `FechaEmisionIR` conserva el instante de la FE.
+
+El [control de fecha](src/emission/reference_age.rs) usa el reloj del servicio. Desde el siguiente milisegundo, el alta, la preparación y la admisión de una NC o ND devuelven 409 `CORRECTION_REFERENCE_EXPIRED`. El trabajador vuelve a comprobar el límite y deriva a revisión el trabajo vencido antes de transmitir. Siguen disponibles las consultas autorizadas, la conciliación de envíos, los archivos y las repeticiones idempotentes.
+
+[VD](tests/delivery/adjustments/anniversary.rs) ejecuta procesos desechables con un instante fiscal fijo solo en la compilación `lab` del simulador de ajustes. La API no acepta una fecha del cliente. Los certificados, las reservas de trabajos y los reintentos conservan su propio reloj.
+
+### Límite fiscal de las NC
+
+Billing compara en la moneda original y con cinco decimales los importes con impuestos. Por factura deben cumplirse `NC aceptadas + NC comprometidas + nueva NC ≤ FE + ND aceptadas`. El [cálculo](src/emission/credit_limit.rs) incluye las notas históricas de la misma empresa y ambiente. Cuenta una sola vez cada documento, aunque existan varias credenciales, consultas o descargas. Las ND pendientes, inciertas o rechazadas no dan margen. El importe comercial y las cantidades siguen a cargo de la aplicación.
+
+El alta confirmada reserva el importe de la NC, incluso antes de firmar. La reserva se mantiene durante el envío, ante incertidumbre y en revisión manual. Una aceptación la confirma sin duplicarla. Solo se libera con rechazo acreditado o descarte definitivo auditado sin envío. El exceso devuelve 409 `CREDIT_NOTE_FISCAL_LIMIT_EXCEEDED`. Una contradicción fiscal devuelve 409 `CREDIT_NOTE_HISTORY_INCONSISTENT`. La autorización y la recuperación idempotente preceden al cálculo para una orden nueva. Se vuelve a comprobar antes de firmar y transmitir. El exceso no impide conciliar lo ya enviado. El [ensayo de acumulación](tests/delivery/adjustments/accumulated.rs) se ejecuta al final de `adjustments`, separado de los conteos de las siete operaciones iniciales.

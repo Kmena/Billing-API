@@ -293,12 +293,7 @@ fn reference(xml: &mut Xml, p: &Value) -> Result<()> {
             && digits(key, 50)
             && &key[29..31] == "01"
             && DateTime::parse_from_rfc3339(date).is_ok()
-            && matches!(
-                code,
-                "01" | "02" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12" | "99"
-            )
-            && reason.trim().encode_utf16().count() >= 3
-            && reason.encode_utf16().count() <= 180,
+            && adjustment::reference(code, p.get("codeOther"), reason),
         "FISCAL_XML_CORRECTION_REFERENCE_INVALID",
     )?;
     xml.open("InformacionReferencia");
@@ -306,7 +301,35 @@ fn reference(xml: &mut Xml, p: &Value) -> Result<()> {
     xml.field("Numero", key);
     xml.field("FechaEmisionIR", date);
     xml.field("Codigo", code);
+    xml.optional("CodigoReferenciaOTRO", &p["codeOther"]);
     xml.field("Razon", reason);
     xml.close("InformacionReferencia");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_stored_references_cannot_be_prepared() {
+        let mut snapshot = json!({"documentTypeCode":"01","clave":format!("{}01{}","0".repeat(29),"0".repeat(19)),
+            "issueDate":"2026-12-01T00:00:00.000Z","reason":"Motivo de la orden"});
+        for kind in [Kind::CreditNote, Kind::DebitNote] {
+            for code in ["99", "09", "10", "12"] {
+                snapshot["code"] = json!(code);
+                let error = reference(&mut Xml::new(kind), &snapshot).unwrap_err();
+                assert_eq!(error.code, "FISCAL_XML_CORRECTION_REFERENCE_INVALID");
+            }
+            snapshot["code"] = json!("99");
+            snapshot["codeOther"] = json!("\u{200b}".repeat(5));
+            let error = reference(&mut Xml::new(kind), &snapshot).unwrap_err();
+            assert_eq!(error.code, "FISCAL_XML_CORRECTION_REFERENCE_INVALID");
+            snapshot["code"] = json!("02");
+            snapshot["codeOther"] = json!("Otra referencia");
+            assert!(reference(&mut Xml::new(kind), &snapshot).is_err());
+            snapshot.as_object_mut().unwrap().remove("codeOther");
+            reference(&mut Xml::new(kind), &snapshot).unwrap();
+        }
+    }
 }

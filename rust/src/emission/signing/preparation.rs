@@ -42,7 +42,23 @@ impl Document {
     pub(in crate::emission) async fn preparation_status(
         self,
         db: &mut PgConnection,
+        issuing: bool,
     ) -> Result<&'static str> {
+        if issuing {
+            self.check_reference_age(db).await?;
+        }
+        if matches!(self.kind, Kind::CreditNote | Kind::DebitNote)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM fiscal_documents
+                WHERE id=$1 AND reference_snapshot ? 'adjustment')",
+            )
+            .bind(self.id)
+            .fetch_one(&mut *db)
+            .await?
+        {
+            adjustment::verify(db, self, issuing).await?;
+            return Ok(READY);
+        }
         let status = status(
             self.kind,
             self.target.environment,
@@ -52,16 +68,17 @@ impl Document {
         if self.kind == Kind::CreditNote && status == READY {
             // A stored note may predate this implementation. Qualify its
             // accepted source and entire adjustment, also on promotion.
-            let source:Option<Uuid> = sqlx::query_scalar("SELECT s.id FROM fiscal_documents d
+            let source:Option<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',s.id,'totals',s.totals) FROM fiscal_documents d
                 JOIN fiscal_documents s ON s.id=d.source_fiscal_document_id AND s.tenant_id=d.tenant_id
                 AND s.company_id=d.company_id AND s.environment=d.environment AND s.type='INVOICE'
                 AND s.status='ACCEPTED' AND s.disposed_at IS NULL AND s.clave=d.reference_snapshot->>'clave'
                 AND s.receiver_snapshot=d.receiver_snapshot AND s.currency=d.currency
                 AND s.exchange_rate IS NOT DISTINCT FROM d.exchange_rate AND s.lines=d.lines
                 AND s.totals=d.totals WHERE d.id=$1 AND d.type='CREDIT_NOTE' AND d.environment='SANDBOX'
-                FOR SHARE OF s").bind(self.id).fetch_optional(db).await?;
-            if source.is_none() {
-                return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
+                FOR SHARE OF s").bind(self.id).fetch_optional(&mut *db).await?;
+            let invoice = source.ok_or_else(|| Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))?;
+            if issuing {
+                credit_limit::check(db, self.tenant, self.target, &invoice, 0).await?;
             }
         }
         Ok(status)

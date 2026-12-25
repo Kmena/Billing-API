@@ -144,7 +144,8 @@ async function exercise(lab,run){
             started=true;
             const config=docker('exec',proxy,'nginx','-T','-c','/tmp/qx.conf');
             for(const directive of ['proxy_next_upstream off','proxy_cache off','client_max_body_size 3m','proxy_read_timeout 5s','proxy_pass http://127.0.0.1:3001'])assert(config.includes(directive));
-            console.log('07-F nginx -t/-T, 3m, read 5s, connect 1s, proxy_next_upstream off, cache off');
+            assert(config.includes('proxy_read_timeout 60s'));
+            console.log('07-F nginx -t/-T, 3m, read 5s (prepare-xml 60s), connect 1s, proxy_next_upstream off, cache off');
             break;
           }
           case 'reload':docker('exec',proxy,'nginx','-s','reload','-c','/tmp/qx.conf');break;
