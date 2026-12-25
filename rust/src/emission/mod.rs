@@ -1,4 +1,5 @@
 //! Explicit creation commands. The read-only pilot never mounts these routes.
+pub mod delivery;
 mod document;
 mod http;
 mod payload;
@@ -266,6 +267,11 @@ async fn execute(
             .await
             .map(|v| (StatusCode::OK, v)),
         _ if !matches!(target.environment, Environment::Sandbox) => {
+            Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))
+        }
+        _ if std::env::var("BILLING_PROCESS").as_deref() == Ok("api")
+            && !delivery::permitted(target.company) =>
+        {
             Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))
         }
         Operation::Respond { .. } => receiver::create(&mut tx, &scope, headers, body).await,

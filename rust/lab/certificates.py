@@ -128,6 +128,8 @@ if __name__ == "__main__":
         store = tempfile.mkdtemp(prefix="billing-evidence-")
         shutil.copyfile("tests/sample.xml", os.path.join(store, "sample.xml"))
         os.environ["LOCAL_STORAGE_PATH"] = store
+        if os.environ.get("QX_DELIVERY") == "true":
+            os.environ["BILLING_TOKEN_DIR"] = tempfile.mkdtemp(prefix="qx-vault-")
         for label, material in (("FIRST", generate()), ("NEXT", generate()),
                                 ("EXPIRED", generate(start=-2, end=-1)),
                                 ("FUTURE", generate(start=1, end=2)),

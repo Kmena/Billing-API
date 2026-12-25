@@ -39,7 +39,10 @@ fn status(
 }
 
 impl Document {
-    pub(super) async fn preparation_status(self, db: &mut PgConnection) -> Result<&'static str> {
+    pub(in crate::emission) async fn preparation_status(
+        self,
+        db: &mut PgConnection,
+    ) -> Result<&'static str> {
         let status = status(
             self.kind,
             self.target.environment,

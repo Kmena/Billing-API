@@ -4,6 +4,7 @@ mod readiness;
 
 use crate::auth;
 use axum::http::HeaderMap;
+pub(crate) use readiness::connection_available;
 pub use readiness::{EnvironmentSecrets, SecretKind, SecretProvider};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -47,6 +48,7 @@ pub enum Operation<'a> {
         invoice_xml: &'a str,
     },
     ReadReceiverMessage,
+    ReconcileReceiverMessage,
     ReadInvoiceSubmission,
     ReadInvoiceArtifact,
     ReadCreditArtifact,
@@ -81,6 +83,11 @@ impl Operation<'_> {
                     Decision::Partial => "RECEIVER_PARTIAL",
                     Decision::Reject => "RECEIVER_REJECT",
                 }),
+            ),
+            Self::ReconcileReceiverMessage => (
+                "receiver-message.reconcile",
+                "receiver-messages:write",
+                None,
             ),
             Self::ReadReceiverMessage => ("receiver-message.read", "receiver-messages:read", None),
             Self::ReadInvoiceSubmission => ("invoice.submission.read", "invoices:write", None),
@@ -261,6 +268,10 @@ pub(crate) async fn authorize(
         .bind(target.company)
         .bind(target.environment.name())
         .bind(scope)
+        .bind(
+            matches!(operation, Operation::ReconcileReceiverMessage)
+                .then_some(Operation::ReadReceiverMessage.policy().1),
+        )
         .fetch_optional(&mut *db)
         .await?
         .ok_or_else(|| Denied::new(401, "API_KEY_INVALID"))?;

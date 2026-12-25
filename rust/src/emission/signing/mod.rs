@@ -3,9 +3,11 @@
 mod engine;
 mod evidence;
 mod preparation;
+pub(super) use evidence::save_response;
+pub(super) use storage::Publication;
 mod storage;
 use super::*;
-use storage::{File, Publication};
+use storage::File;
 use tokio::sync::Semaphore;
 use xml::Kind;
 
@@ -135,10 +137,10 @@ pub struct Signed {
 
 #[derive(Clone, Copy)]
 pub(super) struct Document {
-    tenant: Uuid,
-    target: Target,
-    id: Uuid,
-    kind: Kind,
+    pub(super) tenant: Uuid,
+    pub(super) target: Target,
+    pub(super) id: Uuid,
+    pub(super) kind: Kind,
 }
 impl Document {
     fn mr(self) -> bool {
@@ -179,6 +181,15 @@ pub async fn sign(
     let key = auth::authenticate(headers, pool)
         .await
         .map_err(|e| Denied::new(e.status().as_u16(), e.code))?;
+    authorized_sign(pool, key, target, kind, id).await
+}
+pub(super) async fn authorized_sign(
+    pool: &PgPool,
+    key: auth::Key,
+    target: Target,
+    kind: Kind,
+    id: Uuid,
+) -> Result<Signed> {
     let _slot = SLOTS.acquire().await.unwrap();
     let mut tx = pool.begin().await?;
     let mut event = Event::new();

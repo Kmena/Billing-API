@@ -122,11 +122,18 @@ async fn document(
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
     let url = env::var("DATABASE_URL").map_err(|_| "Missing DATABASE_URL")?;
+    let writable = env::var("BILLING_PROCESS").as_deref() == Ok("api");
+    if writable && !billing_read::emission::delivery::simulation() {
+        return Err("Isolated simulator required");
+    }
     let pool = PgPoolOptions::new()
         .max_connections(8)
         .acquire_timeout(Duration::from_secs(2))
-        .after_connect(|conn, _| {
+        .after_connect(move |conn, _| {
             Box::pin(async move {
+                if writable {
+                    return Ok(());
+                }
                 sqlx::query("SET default_transaction_read_only = on")
                     .execute(&mut *conn)
                     .await?;
@@ -141,7 +148,15 @@ async fn main() -> Result<(), &'static str> {
     let app = Router::new()
         .route("/health/ready", get(ready))
         .route("/api/v1/fiscal-documents/{id}", get(document))
-        .with_state(pool);
+        .with_state(pool.clone());
+    let app = if writable {
+        app.merge(billing_read::emission::router(pool)).route(
+            "/health/live",
+            get(|| async { Json(json!({"status":"ok"})) }),
+        )
+    } else {
+        app
+    };
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000")
         .await
         .map_err(|_| "Cannot bind")?;

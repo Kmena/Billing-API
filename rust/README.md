@@ -150,6 +150,56 @@ La [habilitación de notas](src/emission/signing/preparation.rs) se comprueba ta
 
 El ensayo contrasta [ocho configuraciones](tests/evidence/notes.json) con la función de STAG en un contexto aislado sin clientes de red. Los valores de esa matriz solo se usan para evaluar condiciones. Los procesos que prueban la promoción y la denegación HTTP tienen proveedores simulados y carecen de secretos de firma. La ruta permanece fuera del piloto de lectura.
 
+## 07 · Ejecución durable en el laboratorio
+
+Desde `billing`, con Docker Linux y el mismo Qx-Suite desechable de 06, ejecutar `node --env-file=.env.qubix.local rust/lab/issuer.cjs delivery`. El lanzador crea su propia base, rol, firmas y almacenes temporales. Instala las migraciones SQLx, ejecuta las pruebas de [entrega](tests/delivery/mod.rs) y destruye exclusivamente esos recursos al finalizar. La prueba usa la imagen de 06 y `nginx:stable-alpine`. El verificador de cada llamada consulta PostgreSQL por otra conexión antes de responder. Las pruebas de 04–06 siguen ejecutándose por separado con el argumento `emission`.
+
+El binario predeterminado conserva el piloto de lectura. La compilación con `--features lab` habilita dos procesos independientes. `billing-read` con `BILLING_PROCESS=api` monta las rutas de escritura y lectura. `billing-worker` consume una partición de empresa. Ambos requieren `NODE_ENV=test`, proveedores reales desactivados y la empresa SANDBOX indicada por `BILLING_STAG_ALLOWED_COMPANY_ID`. Una empresa protegida mediante `DEMO_STAG_PROTECTED_COMPANY_ID` queda excluida. La ND permanece bloqueada para transmisión y la NC conserva la habilitación de 06. La API conserva los permisos v1, incluido `invoices:write` para consultar un envío. El identificador de la orden inicial sobrevive a rotaciones de clave. El trabajador comprueba si la clave que autorizó el envío sigue habilitada antes de cada llamada.
+
+[Nginx](delivery.conf) dirige las rutas del conector a la API, hereda [los límites](proxy.inc) y no almacena ni reenvía respuestas o solicitudes. El ensayo reemplaza solo la dirección interna del backend por un enlace de prueba en el espacio de red privado de Rust. Este enlace puede retener un 202 ya confirmado para obtener un 504 real. Después de un 502 o 504 el cliente recupera la misma identidad. No solicita otro documento ni cambia la clave idempotente.
+
+### Política, historial y recuperación
+
+[0701](migrations/0701_delivery.sql) amplía los trabajos de 04. Cada operación mantiene un único cursor. El trabajador reserva con bloqueo por empresa durante la admisión, bloqueo de fila con `SKIP LOCKED`, UUID de propietario y versión creciente. Confirma el intento antes del HTTP y libera la conexión. El resultado, los archivos, la fecha siguiente y el cambio de estado se confirman juntos tras verificar de nuevo propietario, versión y vigencia. Una reserva de POST perdida solo permite consultar. La vista `fiscal_work` conserva el estado actual y `fiscal_attempts` registra la secuencia por fase. `fiscal_queue_metrics` expone profundidad, edad, vencidos, resultados inciertos, consultas, errores, revisiones y tiempo de decisión por empresa y ambiente.
+
+La política se fija al admitir la orden o al adoptar un pendiente. Prefijo `BILLING_QUEUE_` para todos los ajustes siguientes.
+
+| Parámetro | Valor predeterminado | Función |
+|---|---:|---|
+| PREPARE_MR, TOKEN, VALIDATE, POST, QUERY | 2, 6, 3, 3, 10 | Presupuestos acumulados por fase |
+| AGE | 86400 | Segundos hasta revisión |
+| LEASE | 30 | Segundos de reserva |
+| DELAY_MS, CAP_MS | 1000, 60000 | Espera exponencial con variación, respetando Retry-After |
+| CONCURRENCY | 1 | Máximo de reservas concurrentes por empresa y ambiente |
+
+`SPEC10_SINGLE_STAG_POST` conserva un único POST fiscal por defecto. Solo el ensayo con valor explícito `false` en API y worker permite reanudar un POST descartado de forma concluyente. Los callbacks se registran como avisos y recuperan el cursor existente. No cambian el dictamen ni acortan esperas.
+
+### Autorizar una revisión
+
+El worker registra `submission.review-required` y deja una alerta persistente en la vista. Para continuar la misma orden usar la ruta autorizada `POST …/{id}/submission/reconcile` con `X-Review-Reason` igual a `VERIFY_RECEIPT`, `CREDENTIALS_RESTORED` o `PROVIDER_RECOVERED`. La conciliación de MR exige lectura y escritura. Un trabajo activo conserva su curso. Los terminales permanecen cerrados. [La autorización](src/emission/delivery/review.sql) bloquea el cursor y deja una sola concesión por revisión, con actor, operación, motivo, número, fase, continuación, límites y vencimiento auditados en la misma transacción.
+
+Antes de un POST se puede volver a preparar el MR o renovar TOKEN y continuar en VALIDATE o POST, según la evidencia. Se exige un historial completo sin consultas ni transmisiones posibles. Cada reserva previa de POST debe acreditar que no hubo escritura. Tras un acuse, una consulta previa, un resultado incierto o historial incompleto solo se permite TOKEN seguido de QUERY con la identidad original. El worker vuelve a validar al actor y los requisitos de ejecución.
+
+[La migración 0702](migrations/0702_review.sql) guarda en el cursor el límite de la concesión por fase y su vencimiento. Cada fase necesaria que haya agotado su presupuesto dispone de un intento más sobre el total ya utilizado, incluido el importado. Las fases que aún disponen de intentos mantienen su presupuesto original. No se acumulan ampliaciones sin usar. La fecha más temprana es la mayor entre la programación anterior y la autorización. Desde ahí se concede el mayor entre AGE y dos reservas LEASE, para permitir la preparación y renovación incluso con AGE menor que una reserva. El primer límite alcanzado vuelve a exigir revisión. Se preservan creación, política de admisión y contadores. [El ensayo VE](tests/delivery/resume.rs) cubre concesión simultánea, credencial revocada, espera previa al POST, fallos persistentes, pérdida de reserva y consulta posterior al envío.
+
+El único [transporte](src/emission/delivery/provider.rs) de este ensayo es HTTP de bucle local en `BILLING_SIMULATOR_PORT`. No usa DNS, redirecciones ni reintentos internos. Las credenciales se obtienen de referencias de empresa y ambiente. Los tokens del simulador se conservan en un directorio privado efímero `BILLING_TOKEN_DIR` separado de los XML, fuera de los trabajos y registros. Si falta el token se programa otra autenticación. Para MR el simulador exige clave y consecutivo, identidad de la compradora y evidencia con el consecutivo correcto. El formato de consulta por clave y consecutivo es exclusivo del ensayo. No acredita el contrato de un proveedor real. Una respuesta de la FE sola exige revisión.
+
+### Intentos y transmisiones
+
+El vencimiento de `AGE` provoca una revisión local aunque la fecha mínima de red siga en el futuro o estén ocupadas las plazas de envío de la empresa. Se respeta una reserva vigente. Si también ha caducado la reserva, el intento conserva su error de vencimiento y el cursor registra la revisión por edad en la misma transacción. Durante la revisión y al autorizar la continuación se mantiene cualquier plazo de red pendiente, incluido `Retry-After`. [El ensayo VD](tests/delivery/age.rs) contrasta las marcas de tiempo con el primer acceso real al simulador después de la autorización.
+
+Para admitir una reserva, el worker cuenta las reservas vigentes de la empresa en el mismo ambiente. Tras la admisión, ese total debe respetar tanto el tope de la candidata como el menor tope de las reservas vigentes. La consulta se ejecuta con el bloqueo transaccional por empresa ya adquirido. Las órdenes sin reserva y las reservas caducadas o liberadas dejan la capacidad disponible. [El ensayo V6](tests/delivery/concurrency.rs) comprueba los dos órdenes de llegada con topes distintos, plazas simultáneas, revisión por edad y relevo de pg-boss.
+
+Cada reserva consume un intento de fase en `fiscal_attempts`. Los contadores `post_count` y `attemptCount` reflejan transmisiones posibles o efectivas, incluida una reserva en curso. Si falta el token antes del POST se programa TOKEN con continuación POST. Si falla la conexión antes de escribir se reprograma la misma fase. Solo el cierre con propietario y versión vigentes puede liberar el cupo de transmisión, al registrar el fallo local en la misma transacción. El intento y su espera se mantienen. Las fechas de transmisión se toman de la reserva cuando se confirma una transmisión posible o efectiva.
+
+Una reserva perdida, un error al escribir o una respuesta ambigua conservan el cupo consumido. Solo se puede consultar la identidad original o pasar a revisión. [El ensayo VC](tests/delivery/recovery.rs) contrasta PostgreSQL con el simulador, un puerto de loopback cerrado y un receptor que corta la conexión tras leer una parte de la petición.
+
+### Relevo controlado
+
+Antes del primer reclamo, transferir junto a cada orden una copia completa de la política de admisión como quinto parámetro de `adopt.sql`. La transferencia valida los diez límites enteros, el tope respecto de la espera y el booleano `single`. Si falta un valor, la inserción no crea exactamente un cursor o pg-boss no confirma exactamente un trabajo, revertir la transacción completa. Una vez confirmada, contrastar política, fechas, identidad y contadores antes de reactivar el consumo. Un cursor importado sin política queda bloqueado. Los workers pueden imponer POST único aunque la política transferida permita repetir.
+
+[El control de ensayo](lab/delivery.cjs) llama al servicio de STAG y a su adaptador pg-boss en una partición detenida. El mismo cliente PostgreSQL ejecuta la reserva pública de pg-boss, [la adopción](lab/adopt.sql) y la confirmación pública. El ensayo revierte una transferencia y la repite. El ID de origen es único. Solo se permite envío con trabajo confirmado y estado QUEUED sin intento previo. Los estados inciertos pasan a consulta, respetando presupuestos y fechas del registro anterior. Ninguna consulta escribe en tablas privadas de pg-boss. El ensayo integral de ida y retorno de particiones corresponde a 09.
+
 ## Evidencia del piloto de lectura
 
 - [Acceso temporal](lab/access.sql) limitado a cinco tablas y columnas concretas. [Pruebas](lab/run.cjs) de denegación incluso sin el valor predeterminado de solo lectura. Comparación de todas las filas y columnas antes y después de Rust. NestJS registra auditoría y uso de claves, por lo que la comprobación de NestJS omite esas dos tablas. No registrar por consola las filas ni las credenciales.

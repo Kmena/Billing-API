@@ -38,13 +38,13 @@ pub(super) struct File {
 // A transaction owns only the files it actually linked. Never take
 // ownership of a file from a previous attempt or an existing storage key.
 #[derive(Default)]
-pub(super) struct Publication {
+pub(in crate::emission) struct Publication {
     created: Vec<(PathBuf, fs::Metadata)>,
     committing: bool,
 }
 
 impl Publication {
-    pub fn store(&mut self, bytes: &[u8]) -> Result<File> {
+    pub(super) fn store(&mut self, bytes: &[u8]) -> Result<File> {
         let root = root()?;
         let key = format!("{}.xml", Uuid::new_v4());
         let pending = root.join(format!(".{key}.tmp"));

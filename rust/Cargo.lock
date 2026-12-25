@@ -119,6 +119,8 @@ dependencies = [
  "base64",
  "chrono",
  "form_urlencoded",
+ "httparse",
+ "httpdate",
  "rand",
  "serde_json",
  "sha2",

@@ -1,5 +1,6 @@
 #![cfg(feature = "lab")]
 mod common;
+mod delivery;
 mod evidence;
 #[path = "evidence/signing.rs"]
 mod signing;
@@ -127,7 +128,7 @@ async fn reconciliation(db: &PgPool, buyer: &App, sale: &Value, evidence: &evide
     let first = snapshot(db).await;
     assert_eq!(first.len(), 39);
     assert_eq!(first["receiver_artifacts"].0, 0);
-    assert_eq!(first["_sqlx_migrations"].0, 4);
+    assert_eq!(first["_sqlx_migrations"].0, 6);
     migrate(db).await.unwrap();
     evidence.verify(db, "after migration replay").await;
     assert_eq!(first, snapshot(db).await);
@@ -428,6 +429,11 @@ async fn emission() {
     let rotated = app(&db, TENANT, A.parse().unwrap(), "TEST", &scopes).await;
     let wrong = app(&db, TENANT, B.parse().unwrap(), "TEST", &scopes).await;
     let sale: Value = serde_json::from_str(&std::env::var("QX_BODY").unwrap()).unwrap();
+    if std::env::var("QX_DELIVERY").as_deref() == Ok("true") {
+        migrate(&db).await.unwrap();
+        delivery::check(&db, &rotated, &wrong, &sale).await;
+        return;
+    }
     reconciliation(&db, &wrong, &sale, &evidence).await;
     historical_replays(&db, &rotated).await;
     decimal_evidence(&db, &rotated, &sale).await;

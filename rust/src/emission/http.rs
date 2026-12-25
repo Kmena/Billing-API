@@ -12,6 +12,12 @@ type Params = Path<HashMap<String, String>>;
 
 pub fn router(pool: PgPool) -> Router {
     let resources = Router::new()
+        .route("/{resource}/{id}/submit", post(delivery::submission))
+        .route("/{resource}/{id}/submission", get(delivery::submission))
+        .route(
+            "/{resource}/{id}/submission/reconcile",
+            post(delivery::submission),
+        )
         .route("/identity-by-idempotency", get(lookup))
         .route("/identity-by-fiscal-evidence", post(evidence))
         .route("/receiver-messages/{id}", get(status))
@@ -23,6 +29,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/receiver-messages/{id}/artifacts/{kind}", get(artifacts))
         .route("/{resource}", post(create));
     Router::new()
+        .route("/api/v1/hacienda/callback", post(delivery::callback))
         .route("/api/v1/invoices", post(create))
         .route(
             "/api/v1/fiscal-documents/{id}/prepare-xml",
@@ -36,7 +43,7 @@ pub fn router(pool: PgPool) -> Router {
         .with_state(pool)
 }
 
-fn response(id: Uuid, result: Result<Reply>, mr: bool) -> Response {
+pub(super) fn response(id: Uuid, result: Result<Reply>, mr: bool) -> Response {
     let correlation = id.to_string();
     let mut response = match result {
         Ok((status, value)) => (status, Json(value)).into_response(),
@@ -67,7 +74,7 @@ fn response(id: Uuid, result: Result<Reply>, mr: bool) -> Response {
     response
 }
 
-fn correlation(headers: &HeaderMap) -> Uuid {
+pub(super) fn correlation(headers: &HeaderMap) -> Uuid {
     headers
         .get("x-correlation-id")
         .and_then(|v| v.to_str().ok())
@@ -84,7 +91,7 @@ fn target(company: &str, env: &str) -> Result<Target> {
         },
     })
 }
-fn scoped(path: &HashMap<String, String>) -> Result<Target> {
+pub(super) fn scoped(path: &HashMap<String, String>) -> Result<Target> {
     target(&path["company"], &path["environment"])
 }
 

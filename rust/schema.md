@@ -284,9 +284,17 @@ SQLx -> lease_version bigint NOT NULL
 SQLx -> started_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
 SQLx -> finished_at timestamp with time zone NULL
 SQLx -> result text NULL
+SQLx -> phase text NOT NULL
+SQLx -> phase_attempt integer NOT NULL
+SQLx -> http_status integer NULL
+SQLx -> next_at timestamp with time zone NULL
+SQLx -> next_phase text NULL
 CHECK ((attempt > 0))
+CHECK ((phase_attempt > 0))
 FOREIGN KEY (job_id) REFERENCES fiscal_jobs(id)
 PRIMARY KEY (job_id, attempt)
+UNIQUE (job_id, phase, phase_attempt)
+CREATE UNIQUE INDEX fiscal_attempts_job_id_phase_phase_attempt_key ON public.fiscal_attempts USING btree (job_id, phase, phase_attempt)
 CREATE UNIQUE INDEX fiscal_attempts_pkey ON public.fiscal_attempts USING btree (job_id, attempt)
 ~~~
 
@@ -621,16 +629,44 @@ SQLx -> lease_version bigint NOT NULL DEFAULT 0
 SQLx -> lease_until timestamp with time zone NULL
 SQLx -> run_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
 SQLx -> result text NULL
+SQLx -> actor_id uuid NOT NULL
+SQLx -> created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
+SQLx -> resolved_at timestamp with time zone NULL
+SQLx -> policy jsonb NULL
+SQLx -> continuation text NOT NULL DEFAULT 'VALIDATE'::text
+SQLx -> last_code text NULL
+SQLx -> acknowledged boolean NOT NULL DEFAULT false
+SQLx -> uncertain boolean NOT NULL DEFAULT false
+SQLx -> token_version bigint NOT NULL DEFAULT 0
+SQLx -> import_posts integer NOT NULL DEFAULT 0
+SQLx -> import_queries integer NOT NULL DEFAULT 0
+SQLx -> post_count integer NOT NULL DEFAULT 0
+SQLx -> query_count integer NOT NULL DEFAULT 0
+SQLx -> review_grants integer NOT NULL DEFAULT 0
+SQLx -> location text NULL
+SQLx -> legacy_job uuid NULL
+SQLx -> review_until timestamp with time zone NULL
+SQLx -> review_limits jsonb NOT NULL DEFAULT '{}'::jsonb
 CHECK (((owner_id IS NULL) = (lease_until IS NULL)))
+CHECK ((jsonb_typeof(review_limits) = 'object'::text))
 CHECK ((num_nonnulls(receiver_message_id, submission_id) = 1))
+CHECK ((post_count >= 0))
+CHECK ((query_count >= 0))
+FOREIGN KEY (actor_id) REFERENCES api_keys(id)
 FOREIGN KEY (receiver_message_id) REFERENCES receiver_messages(id)
 FOREIGN KEY (submission_id) REFERENCES fiscal_submissions(id)
 PRIMARY KEY (id)
+UNIQUE (legacy_job)
+UNIQUE (receiver_message_id)
 UNIQUE (receiver_message_id, phase)
+UNIQUE (submission_id)
 UNIQUE (submission_id, phase)
 CREATE INDEX fiscal_jobs_due ON public.fiscal_jobs USING btree (run_at) WHERE (result IS NULL)
+CREATE UNIQUE INDEX fiscal_jobs_legacy_job_key ON public.fiscal_jobs USING btree (legacy_job)
 CREATE UNIQUE INDEX fiscal_jobs_pkey ON public.fiscal_jobs USING btree (id)
+CREATE UNIQUE INDEX fiscal_jobs_receiver_message_id_key ON public.fiscal_jobs USING btree (receiver_message_id)
 CREATE UNIQUE INDEX fiscal_jobs_receiver_message_id_phase_key ON public.fiscal_jobs USING btree (receiver_message_id, phase)
+CREATE UNIQUE INDEX fiscal_jobs_submission_id_key ON public.fiscal_jobs USING btree (submission_id)
 CREATE UNIQUE INDEX fiscal_jobs_submission_id_phase_key ON public.fiscal_jobs USING btree (submission_id, phase)
 ~~~
 

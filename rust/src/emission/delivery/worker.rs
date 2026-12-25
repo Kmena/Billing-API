@@ -1,0 +1,521 @@
+use super::provider::Provider;
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sqlx::{Postgres, Transaction, postgres::PgRow};
+use std::time::Duration;
+use tokio::time::sleep;
+
+pub async fn run(pool: PgPool) -> Result<()> {
+    let provider = Provider::new()?;
+    let owner = Uuid::new_v4();
+    let company = env::var("BILLING_STAG_ALLOWED_COMPANY_ID").map_err(|_| blocked())?;
+    let company = uuid(&company)?;
+    if !permitted(company) {
+        return Err(blocked());
+    }
+    loop {
+        match tick(&pool, &provider, owner, company).await {
+            Ok(true) => continue,
+            Ok(false) => sleep(Duration::from_millis(100)).await,
+            Err(e) => {
+                eprintln!("worker: {}", e.code);
+                sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+pub(super) struct Job {
+    pub id: Uuid,
+    pub version: i64,
+    pub correlation: Uuid,
+    pub phase: String,
+    pub continuation: String,
+    pub doc: Document,
+    pub clave: String,
+    pub sequence: String,
+    pub token: i64,
+    actor: Uuid,
+    owner: Uuid,
+    policy: Value,
+    attempt: i32,
+    posts: i32,
+    grants: i32,
+    review_limits: Value,
+    acknowledged: bool,
+    uncertain: bool,
+    signed: Option<String>,
+}
+
+pub(super) struct Outcome {
+    next: String,
+    code: &'static str,
+    pub http: Option<i32>,
+    pub delay: i64,
+    pub location: Option<String>,
+    pub xml: Option<String>,
+    before_write: bool,
+}
+impl Outcome {
+    pub fn next(next: &str, code: &'static str) -> Self {
+        Self {
+            next: next.into(),
+            code,
+            http: None,
+            delay: 0,
+            location: None,
+            xml: None,
+            before_write: false,
+        }
+    }
+    // Opt in only for failures known to precede every possible socket write.
+    pub fn unsent(mut self) -> Self {
+        self.before_write = true;
+        self
+    }
+    pub fn review(code: &'static str) -> Self {
+        Self::next("", code)
+    }
+}
+
+impl Job {
+    fn from(r: PgRow, owner: Uuid) -> Result<Self> {
+        Ok(Self {
+            id: r.try_get("id")?,
+            version: r.try_get::<i64, _>("lease_version")? + 1,
+            correlation: r.try_get("correlation_id")?,
+            phase: r.try_get("phase")?,
+            continuation: r.try_get("continuation")?,
+            actor: r.try_get("actor_id")?,
+            owner,
+            doc: Document {
+                id: r.try_get("document_id")?,
+                tenant: r.try_get("tenant_id")?,
+                target: Target {
+                    company: r.try_get("company_id")?,
+                    environment: Environment::Sandbox,
+                },
+                kind: kind(r.try_get("kind")?)?,
+            },
+            clave: r.try_get("clave")?,
+            sequence: r.try_get("sequence")?,
+            policy: match r.try_get::<Option<Value>, _>("policy")? {
+                Some(p) => {
+                    validate_policy(&p)?;
+                    p
+                }
+                None if r.try_get::<Option<Uuid>, _>("legacy_job")?.is_none() => policy()?,
+                None => return Err(blocked()),
+            },
+            attempt: r.try_get("phase_attempt")?,
+            posts: r.try_get("post_count")?,
+            grants: r.try_get("review_grants")?,
+            review_limits: r.try_get("review_limits")?,
+            acknowledged: r.try_get("acknowledged")?,
+            uncertain: r.try_get("uncertain")?,
+            token: r.try_get("token_version")?,
+            signed: r.try_get("signed_digest")?,
+        })
+    }
+    pub fn mr(&self) -> bool {
+        self.signed.is_none()
+    }
+    pub fn single(&self) -> bool {
+        self.policy["single"] != false || single()
+    }
+    fn backoff(&self) -> i64 {
+        let cap = self.policy["CAP_MS"].as_i64().unwrap_or(60000);
+        let base = self.policy["DELAY_MS"].as_i64().unwrap_or(1000);
+        let wait = (base << ((self.attempt - 1).clamp(0, 16))).min(cap);
+        wait + rand::random::<i64>()
+            .rem_euclid((wait / 2).max(1))
+            .min(cap - wait)
+    }
+    pub fn connection_failed(&self) -> Outcome {
+        let mut out = Outcome::next(&self.phase, "ERROR_CONNECT").unsent();
+        out.delay = self.backoff();
+        out
+    }
+    pub fn retry(&self, code: &'static str, delay: i64) -> Outcome {
+        if self.phase == "POST" && self.single() {
+            return self.unknown(code, delay);
+        }
+        let mut out = Outcome::next(&self.phase, code);
+        out.delay = self.backoff().max(delay);
+        out
+    }
+    pub fn unknown(&self, code: &'static str, delay: i64) -> Outcome {
+        let mut out = Outcome::next("QUERY", code);
+        out.delay = self.backoff().max(delay);
+        out
+    }
+    pub fn ambiguous(&self, code: &'static str, delay: i64) -> Outcome {
+        if self.phase == "POST" {
+            self.unknown(code, delay)
+        } else {
+            self.retry(code, delay)
+        }
+    }
+    pub fn renew(&self, code: &'static str) -> Outcome {
+        let mut out = Outcome::next("TOKEN", code);
+        out.delay = self.backoff();
+        out
+    }
+    async fn execute(&self, pool: &PgPool, provider: &Provider) -> Result<Outcome> {
+        let mut db = pool.acquire().await?;
+        let key = auth::Key {
+            id: self.actor,
+            hash: sqlx::query_scalar("SELECT key_hash FROM api_keys WHERE id=$1")
+                .bind(self.actor)
+                .fetch_one(&mut *db)
+                .await?,
+        };
+        let allowed = access::authorize(
+            &mut db,
+            &key,
+            self.doc.target,
+            if self.mr() && self.grants > 0 {
+                Operation::ReconcileReceiverMessage
+            } else {
+                self.doc.kind.operation("")
+            },
+            &mut Event::new(),
+        )
+        .await?;
+        if allowed.tenant != self.doc.tenant {
+            return Err(blocked());
+        }
+        if self.phase == "PREPARE_MR" {
+            drop(db);
+            signing::authorized_sign(pool, key, self.doc.target, self.doc.kind, self.doc.id)
+                .await?;
+            return Ok(Outcome::next("TOKEN", "SIGNED"));
+        }
+        if !digits(&self.clave, 50) || !digits(&self.sequence, 20) {
+            return Err(blocked());
+        }
+        let reference = credentials(&mut db, self.doc).await?;
+        let signed = eligible(
+            &mut db,
+            self.doc,
+            self.phase != "QUERY" && self.continuation != "QUERY",
+        )
+        .await?;
+        if self.signed.as_ref().is_some_and(|s| s != &signed.digest) {
+            return Err(blocked());
+        }
+        let mut body = Value::Null;
+        let token = if self.phase == "TOKEN" {
+            body = serde_json::from_str(&env::var(reference).map_err(|_| blocked())?)
+                .map_err(|_| blocked())?;
+            String::new()
+        } else if let Some(token) = provider.token(self) {
+            token
+        } else {
+            return Ok(self.renew("ERROR_TOKEN_MISSING").unsent());
+        };
+        if self.phase == "POST" {
+            let (seller, buyer) = if self.mr() {
+                let order: Value =
+                    sqlx::query_scalar("SELECT order_body FROM receiver_messages WHERE id=$1")
+                        .bind(self.doc.id)
+                        .fetch_one(&mut *db)
+                        .await?;
+                let invoice = receiver::decode(&order, "invoiceXmlBase64")?;
+                let accepted = receiver::decode(&order, "invoiceAcceptanceXmlBase64")?;
+                if !access::invoice_xml_allowed(&invoice) || !access::invoice_xml_allowed(&accepted)
+                {
+                    return Err(blocked());
+                }
+                let row = sqlx::query(include_str!("../receiver.sql"))
+                    .bind(invoice)
+                    .bind(accepted)
+                    .bind(self.doc.target.company)
+                    .bind(self.doc.tenant)
+                    .fetch_one(&mut *db)
+                    .await?;
+                (
+                    Some(row.try_get::<String, _>("seller_type")?),
+                    Some(row.try_get::<String, _>("buyer_type")?),
+                )
+            } else {
+                (None, None)
+            };
+            let xml = std::str::from_utf8(&signed.bytes).map_err(|_| blocked())?;
+            if !access::invoice_xml_allowed(xml) {
+                return Err(blocked());
+            }
+            body = sqlx::query_scalar(include_str!("wire.sql"))
+                .bind(xml)
+                .bind(&self.clave)
+                .bind(&self.sequence)
+                .bind(seller)
+                .bind(buyer)
+                .bind(self.doc.target.company)
+                .fetch_one(&mut *db)
+                .await?;
+            body["comprobanteXml"] = json!(STANDARD.encode(signed.bytes));
+            if self.mr() {
+                body["consecutivoReceptor"] = json!(self.sequence)
+            }
+        }
+        // Last fence before I/O. The attempt and the lease already committed.
+        let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM fiscal_work WHERE id=$1 AND owner_id=$2 AND lease_version=$3
+            AND lease_until>clock_timestamp() AND result IS NULL AND status NOT IN ('ACCEPTED','REJECTED','SUPERSEDED','FINISHED')
+            AND (receiver_message_id IS NOT NULL OR document_status='READY_TO_SUBMIT'))")
+            .bind(self.id).bind(self.owner).bind(self.version).fetch_one(&mut *db).await?;
+        drop(db);
+        if !current {
+            return Err(blocked());
+        }
+        Ok(provider.call(self, body, &token).await)
+    }
+}
+
+async fn tick(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    // Serialize admission for one issuer only. A fresh snapshot after acquiring
+    // the lock makes the concurrency limit effective even for two processes.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,7))")
+        .bind(company.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let Some(row) = sqlx::query(include_str!("claim.sql"))
+        .bind(company)
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let expired = row.try_get::<Option<Uuid>, _>("owner_id")?.is_some();
+    let old = row.try_get::<bool, _>("too_old")?;
+    let terminal = row.try_get::<bool, _>("terminal")?;
+    let mut job = Job::from(row, owner)?;
+    if job.single() {
+        job.policy["single"] = json!(true)
+    }
+    if terminal {
+        sqlx::query("UPDATE fiscal_attempts SET result='TERMINAL',finished_at=clock_timestamp() WHERE job_id=$1 AND finished_at IS NULL")
+          .bind(job.id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE fiscal_jobs SET result='TERMINAL',owner_id=NULL,lease_until=NULL,resolved_at=now() WHERE id=$1")
+            .bind(job.id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(true);
+    }
+    if expired {
+        job.version -= 1;
+        job.attempt -= 1;
+        let out = job.ambiguous("ERROR_LEASE_EXPIRED", 0);
+        if old {
+            provider.discard(&job, job.token);
+        }
+        finish(pool, tx, &job, out, Completion::Expired { old }).await?;
+        return Ok(true);
+    }
+    let blocked_post =
+        job.phase == "POST" && (job.single() && job.posts > 0 || job.uncertain || job.acknowledged);
+    let limit = job.review_limits[&job.phase]
+        .as_i64()
+        .or_else(|| job.policy[&job.phase].as_i64())
+        .ok_or_else(blocked)?;
+    let over = i64::from(job.attempt) > limit;
+    if old || over || blocked_post {
+        provider.discard(&job, job.token);
+        finish(
+            pool,
+            tx,
+            &job,
+            Outcome::review(if old { "ERROR_MAX_AGE" } else { "ERROR_LIMIT" }),
+            Completion::Local,
+        )
+        .await?;
+        return Ok(true);
+    }
+    // Reserve a possible transmission until the fenced completion commits
+    // positive evidence of no write. Phase budgets use fiscal_attempts instead.
+    sqlx::query("UPDATE fiscal_jobs SET owner_id=$2,lease_version=$3,lease_until=clock_timestamp()+make_interval(secs=>$4),
+       policy=$5,post_count=post_count+(phase='POST')::int,query_count=query_count+(phase='QUERY')::int WHERE id=$1")
+       .bind(job.id).bind(owner).bind(job.version).bind(job.policy["LEASE"].as_f64().ok_or_else(blocked)?).bind(&job.policy).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO fiscal_attempts(job_id,attempt,owner_id,lease_version,phase,phase_attempt)
+        VALUES($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(job.id)
+    .bind(job.version as i32)
+    .bind(owner)
+    .bind(job.version)
+    .bind(&job.phase)
+    .bind(job.attempt)
+    .execute(&mut *tx)
+    .await?;
+    if job.phase == "POST" {
+        sqlx::query("UPDATE fiscal_submissions SET status='SUBMITTING',attempt_count=j.post_count,version=version+1,
+         updated_at=timezone('UTC',clock_timestamp()) FROM fiscal_jobs j WHERE j.id=$1 AND fiscal_submissions.id=j.submission_id")
+         .bind(job.id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    let out = match job.execute(pool, provider).await {
+        Ok(out) => out,
+        Err(error) => {
+            eprintln!("local check: {}", error.code);
+            // The HTTP adapter always returns an Outcome, including for
+            // partial writes. Err here comes only from local prerequisites.
+            Outcome::review("ERROR_LOCAL_CHECK").unsent()
+        }
+    };
+    let authenticated = out.code == "AUTHENTICATED";
+    let terminal = out.next.is_empty();
+    let tx = pool.begin().await?;
+    if finish(pool, tx, &job, out, Completion::Owned).await? {
+        if authenticated || terminal {
+            provider.discard(&job, job.token)
+        }
+    } else if authenticated {
+        provider.discard(&job, job.version)
+    }
+    Ok(true)
+}
+
+enum Completion {
+    Owned,
+    Expired { old: bool },
+    Local,
+}
+
+// The same transaction owns the lease, records evidence, projects v1/MR
+// state, and either schedules a successor or resolves the operation.
+async fn finish(
+    pool: &PgPool,
+    mut tx: Transaction<'_, Postgres>,
+    j: &Job,
+    mut out: Outcome,
+    completion: Completion,
+) -> Result<bool> {
+    let owned = matches!(completion, Completion::Owned);
+    let expired_old = matches!(completion, Completion::Expired { old: true });
+    if owned
+        && sqlx::query(
+            "SELECT id FROM fiscal_jobs WHERE id=$1 AND owner_id=$2 AND lease_version=$3
+        AND lease_until>clock_timestamp() AND result IS NULL FOR UPDATE",
+        )
+        .bind(j.id)
+        .bind(j.owner)
+        .bind(j.version)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let alive = if j.mr() {
+        sqlx::query("SELECT id FROM receiver_messages WHERE id=$1 AND delivery_status<>'FINISHED' FOR UPDATE")
+            .bind(j.doc.id).fetch_optional(&mut *tx).await?.is_some()
+    } else {
+        sqlx::query("SELECT s.id FROM fiscal_submissions s JOIN fiscal_documents d ON d.id=s.fiscal_document_id
+            WHERE d.id=$1 AND d.status='READY_TO_SUBMIT' AND s.status NOT IN ('ACCEPTED','REJECTED','SUPERSEDED') FOR UPDATE OF s,d")
+            .bind(j.doc.id).fetch_optional(&mut *tx).await?.is_some()
+    };
+    if !alive {
+        return Ok(false);
+    }
+    let mut files = signing::Publication::default();
+    if let Some(xml) = out.xml.as_deref() {
+        let valid: bool = sqlx::query_scalar(include_str!("evidence.sql"))
+            .bind(xml)
+            .bind(&j.clave)
+            .bind(if j.mr() { Some(&j.sequence) } else { None })
+            .bind(if out.code == "ACCEPTED" { "1" } else { "3" })
+            .fetch_one(&mut *tx)
+            .await?;
+        if !valid {
+            out = Outcome::review("ERROR_EVIDENCE")
+        } else {
+            signing::save_response(&mut tx, &mut files, j.doc, &j.sequence, xml).await?;
+        }
+    }
+    // A lost overdue lease keeps its own attempt evidence. In that same
+    // transaction the cursor and audit report age, without a new attempt.
+    let code = if expired_old {
+        "ERROR_MAX_AGE"
+    } else {
+        out.code
+    };
+    let result = if expired_old {
+        Some("REVIEW")
+    } else if out.xml.is_some() {
+        Some(out.code)
+    } else if out.next.is_empty() {
+        Some("REVIEW")
+    } else {
+        None
+    };
+    let continuation = if out.next == "TOKEN" && j.phase != "TOKEN" && j.phase != "PREPARE_MR" {
+        &j.phase
+    } else if out.next == "QUERY" {
+        "QUERY"
+    } else {
+        &j.continuation
+    };
+    let release_post = owned && j.phase == "POST" && out.before_write;
+    let possible_post =
+        j.phase == "POST" && !release_post && !matches!(completion, Completion::Local);
+    let ack = out.code == "ACKNOWLEDGED";
+    let unknown = j.phase == "POST" && out.next == "QUERY" && !ack;
+    let changed=sqlx::query("UPDATE fiscal_jobs SET result=$2,last_code=$3,continuation=$4,location=coalesce($5,location),
+        phase=coalesce(nullif($6,''),phase),lease_until=NULL,owner_id=NULL,
+        token_version=CASE WHEN $3='AUTHENTICATED' THEN lease_version ELSE token_version END,
+        run_at=CASE WHEN $2='REVIEW' AND $7::bigint=0 THEN run_at
+            ELSE greatest(run_at,clock_timestamp()+$7::bigint*interval '1 millisecond') END,
+        post_count=post_count-$13::int,policy=coalesce(policy,$14),
+        acknowledged=acknowledged OR $8,uncertain=(uncertain OR $9) AND ($2 IS NULL OR $2='REVIEW'),
+        resolved_at=CASE WHEN $2 IS NOT NULL THEN clock_timestamp() END
+        WHERE id=$1 AND (NOT $10 OR (owner_id=$11 AND lease_version=$12 AND lease_until>clock_timestamp()))")
+        .bind(j.id).bind(result).bind(code).bind(continuation).bind(&out.location).bind(&out.next).bind(out.delay)
+        .bind(ack).bind(unknown).bind(owned).bind(j.owner).bind(j.version).bind(i32::from(release_post)).bind(&j.policy).execute(&mut *tx).await?;
+    if changed.rows_affected() != 1 {
+        return Ok(false);
+    }
+    let recorded=sqlx::query("UPDATE fiscal_attempts a SET result=$2,finished_at=clock_timestamp(),
+        next_at=CASE WHEN j.result IS NULL THEN j.run_at END,next_phase=nullif($3,''),http_status=$4
+        FROM fiscal_jobs j WHERE j.id=$1 AND a.job_id=j.id AND a.lease_version=$5 AND a.finished_at IS NULL")
+        .bind(j.id).bind(out.code).bind(&out.next).bind(out.http).bind(j.version).execute(&mut *tx).await?;
+    if owned && recorded.rows_affected() != 1 {
+        // Never free a transmission slot without a durable attempt record.
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    if result == Some("REVIEW") {
+        sqlx::query("INSERT INTO audit_logs(id,tenant_id,company_id,actor,action,resource,event_class,metadata,correlation_id)
+            VALUES(gen_random_uuid(),$1,$2,'billing-worker','submission.review-required',$3,'FISCAL_AUDIT',jsonb_build_object('code',$4::text),$5)")
+            .bind(j.doc.tenant).bind(j.doc.target.company).bind(j.id.to_string()).bind(code).bind(j.correlation.to_string()).execute(&mut *tx).await?;
+    }
+    if j.mr() {
+        sqlx::query("UPDATE receiver_messages SET delivery_status=CASE WHEN j.result='REVIEW' THEN 'MANUAL_REVIEW'
+            WHEN j.result IS NOT NULL THEN 'FINISHED' WHEN j.phase='PREPARE_MR' THEN 'QUEUED'
+            WHEN j.phase='QUERY' OR j.continuation='QUERY' THEN 'RECONCILING' WHEN j.last_code LIKE 'ERROR_%' THEN 'RETRY_PENDING' ELSE 'IN_PROGRESS' END,
+            hacienda_status=CASE WHEN j.result IN ('ACCEPTED','REJECTED') THEN j.result WHEN j.last_code='ACKNOWLEDGED' THEN 'RECEIVED'
+            WHEN j.last_code='PROCESSING' THEN 'PROCESSING' ELSE hacienda_status END
+            FROM fiscal_jobs j WHERE j.id=$1 AND receiver_messages.id=j.receiver_message_id")
+            .bind(j.id).execute(&mut *tx).await?;
+    } else {
+        sqlx::query(include_str!("project.sql"))
+            .bind(j.id)
+            .bind(out.http)
+            .bind(possible_post)
+            .execute(&mut *tx)
+            .await?;
+        if out.xml.is_some() {
+            sqlx::query(r#"UPDATE fiscal_documents SET status=$2::text::"FiscalDocumentStatus",updated_at=timezone('UTC',clock_timestamp()) WHERE id=$1"#)
+                .bind(j.doc.id).bind(out.code).execute(&mut *tx).await?;
+        }
+    }
+    let xid = files.seal(&mut tx).await?;
+    if let Err(err) = tx.commit().await {
+        if let Ok(mut db) = pool.acquire().await {
+            files.resolve(&mut db, &xid).await
+        }
+        return Err(err.into());
+    }
+    Ok(true)
+}

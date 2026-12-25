@@ -55,7 +55,10 @@ impl Document {
         }
     }
 
-    pub(super) async fn existing(self, db: &mut PgConnection) -> Result<Option<Signed>> {
+    pub(in crate::emission) async fn existing(
+        self,
+        db: &mut PgConnection,
+    ) -> Result<Option<Signed>> {
         let query = if self.mr() {
             "SELECT a.signing_certificate_id,a.storage_key,a.sha256,a.size_bytes
             FROM receiver_artifacts a JOIN fiscal_signing_certificates c ON c.id=a.signing_certificate_id
@@ -197,7 +200,7 @@ pub async fn record_response(
     };
     let mut files = Publication::default();
     let xid = match save_response(&mut tx, &mut files, doc, sequence, xml).await {
-        Ok(xid) => xid,
+        Ok(()) => files.seal(&mut tx).await?,
         Err(error) => {
             // The caller retains the connection. Flush the rollback before
             // returning so a rejected response cannot leave a pending row lock.
@@ -212,13 +215,13 @@ pub async fn record_response(
     Ok(())
 }
 
-async fn save_response(
+pub(in crate::emission) async fn save_response(
     db: &mut PgConnection,
     files: &mut Publication,
     doc: Document,
     sequence: &str,
     xml: &str,
-) -> Result<String> {
+) -> Result<()> {
     let Document {
         tenant, target, id, ..
     } = doc;
@@ -262,7 +265,7 @@ async fn save_response(
         )
         .await?;
     }
-    files.seal(db).await
+    Ok(())
 }
 
 fn object(value: &Value) -> Result<File> {

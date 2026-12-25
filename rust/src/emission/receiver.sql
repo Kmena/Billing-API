@@ -40,7 +40,7 @@ WITH invoice AS (
     tax text PATH 'h:MontoTotalImpuesto'
  ) m
 )
-SELECT f.invoice_key,f.seller,f.seller_type,f.buyer,f.total,coalesce(f.tax,'0') AS tax
+SELECT f.invoice_key,f.seller,f.seller_type,f.buyer,f.buyer_type,f.total,coalesce(f.tax,'0') AS tax
 FROM invoice f JOIN acceptance m ON m.invoice_key=f.invoice_key
 JOIN companies c ON c.id=$3 AND c.tenant_id=$4 AND c.identification_number=f.buyer
 WHERE m.message='1' AND f.invoice_key ~ '^506[0-9]{26}01[0-9]{19}$'

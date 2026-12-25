@@ -11,7 +11,8 @@ disposable(async (lab) => {
   assert.match(url.pathname, /^\/billing_p0_qx[a-f0-9]{12}_test$/);
   url.host = 'Qx-Suite:5432';
   const values = { QX_TEST_DB: url.href, QX_TEST_TOKEN: lab.BILLING_TEST_RUN_TOKEN };
-  const emission = process.argv[2] === 'emission' ? require('./emission.cjs') : null;
+  const queue = process.argv[2] === 'delivery' ? require('./delivery.cjs') : null;
+  const emission = queue || process.argv[2] === 'emission' ? require('./emission.cjs') : null;
   if (emission) Object.assign(values, await emission.seed(lab), {
     NODE_ENV: 'test',
     CORRECTIVE_NOTES_STAG_ENABLED: 'false',
@@ -33,6 +34,11 @@ disposable(async (lab) => {
       values[base + 'pin-' + 'a'.repeat(64)] = dummy();
     }
   }
+  if (queue) Object.assign(values, {
+    QX_DELIVERY: 'true', BILLING_STAG_ALLOWED_COMPANY_ID:'aaaaaaaa-0000-4000-a000-000000000001',
+    BILLING_QUEUE_LEASE:'4', BILLING_QUEUE_DELAY_MS:'150', BILLING_QUEUE_QUERY:'3', BILLING_QUEUE_TOKEN:'4',
+    BILLING_SIMULATOR_PORT:'9751', SPEC10_SINGLE_STAG_POST:'true',
+  });
   const run = () =>
     new Promise((resolve) =>
       execFile(
@@ -40,6 +46,7 @@ disposable(async (lab) => {
         [
           'run',
           '--rm',
+          ...(queue ? ['--name',queue.container] : []),
           '--network',
           'qubix-billing_default',
           '-v',
@@ -65,12 +72,12 @@ disposable(async (lab) => {
           '--',
           '--nocapture',
         ],
-        { env: { ...process.env, ...values }, encoding: 'utf8', timeout: emission ? 300000 : 180000 },
+        { env: { ...process.env, ...values }, encoding: 'utf8', timeout: queue ? 600000 : emission ? 600000 : 180000 },
         (error, stdout, stderr) =>
           resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr }),
       ),
     );
-  const result = emission ? await emission.withSeries(lab, run) : await run();
+  const result = queue ? await queue.exercise(lab,run) : emission ? await emission.withSeries(lab, run) : await run();
   const log = (result.stdout || '') + (result.stderr || '');
   assert(
     !/bk_(test|live)_|postgresql:|argon2id|private-marker-|fiscal-certs\/|hacienda-conn\//i.test(
@@ -80,7 +87,7 @@ disposable(async (lab) => {
   console.log(log.replace(/detail: Some\(.*\), hint:/g, 'detail: [redacted], hint:').trim());
   assert.equal(result.status, 0);
   assert(log.includes('1 passed'));
-  if (emission) await emission.review(lab, log);
+  if (!queue && emission) await emission.review(lab, log);
 }).catch((err) => {
   console.error('Issuer validation failed', err.name, err.code || '');
   process.exitCode = 1;

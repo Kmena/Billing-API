@@ -32,6 +32,7 @@ async fn verify_event(
         CreditNote => ("credit-note.create", "credit-notes:write"),
         DebitNote => ("debit-note.create", "debit-notes:write"),
         Respond { .. } => ("receiver-message.create", "receiver-messages:write"),
+        ReconcileReceiverMessage => ("receiver-message.reconcile", "receiver-messages:write"),
         ReadReceiverMessage => ("receiver-message.read", "receiver-messages:read"),
         ReadInvoiceSubmission => ("invoice.submission.read", "invoices:write"),
         ReadInvoiceArtifact => ("invoice.artifact.read", "invoices:read"),
@@ -622,6 +623,11 @@ async fn issuer_access() {
     );
     denied(request!(buyer, b, accept), 422, "RECEIVER_MISMATCH");
     denied(
+        request!(buyer, b, ReconcileReceiverMessage),
+        403,
+        "INSUFFICIENT_SCOPE",
+    );
+    denied(
         request!(buyer, b, ReadReceiverMessage),
         403,
         "INSUFFICIENT_SCOPE",
@@ -804,6 +810,11 @@ async fn issuer_access() {
     change!("DELETE FROM fiscal_signing_certificates WHERE environment='SANDBOX'");
     blocked(request!(buyer, a, accept), "ACTIVE_CERTIFICATE_MISSING");
     request!(reader, a, ReadReceiverMessage).unwrap();
+    denied(
+        request!(reader, a, ReconcileReceiverMessage),
+        403,
+        "INSUFFICIENT_SCOPE",
+    );
     request!(rotated, a, ReadInvoiceSubmission).unwrap();
     request!(production, live, Invoice).unwrap();
     change!(

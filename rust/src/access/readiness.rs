@@ -57,7 +57,7 @@ impl SecretProvider for EnvironmentSecrets {
     }
 }
 
-fn connection_available(
+pub(crate) fn connection_available(
     target: Target,
     reference: Option<&str>,
     secrets: &impl SecretProvider,

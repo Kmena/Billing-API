@@ -5,7 +5,9 @@ SELECT k.tenant_id, CASE
     WHEN k.integration_profile IS NOT NULL AND k.integration_profile <> 'inventori-fiscal-v1'
       THEN 'INTEGRATION_PROFILE_NOT_AUTHORIZED'
     WHEN t.status <> 'ACTIVE' THEN 'TENANT_INACTIVE'
-    WHEN NOT coalesce($5 = ANY(k.scopes), false) THEN 'INSUFFICIENT_SCOPE'
+    WHEN NOT coalesce($5 = ANY(k.scopes), false)
+      OR ($6::text IS NOT NULL AND NOT coalesce($6 = ANY(k.scopes), false))
+      THEN 'INSUFFICIENT_SCOPE'
     WHEN NOT ((k.environment = 'TEST' AND $4 = 'SANDBOX') OR
               (k.environment = 'LIVE' AND $4 = 'PRODUCTION'))
       THEN 'API_KEY_ENVIRONMENT_NOT_AUTHORIZED'

@@ -3,11 +3,14 @@ name = "billing-read"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "billing-read"
 
 [features]
 lab = []
 
 [dependencies]
+httparse = "1"
+httpdate = "1"
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -142,8 +142,8 @@ pub async fn create(
         .bind(invoice).bind(number.consecutive).bind(decision).bind(auth).bind(body["reason"].as_str()).bind(body)
         .bind(row.try_get::<&str,_>("total")?).bind(row.try_get::<&str,_>("tax")?).bind(hash).execute(&mut *db).await?;
     remember(db, scope, key, id).await?;
-    sqlx::query("INSERT INTO fiscal_jobs(id,receiver_message_id,phase,correlation_id) VALUES(gen_random_uuid(),$1,'PREPARE_MR',$2)")
-        .bind(id).bind(scope.correlation).execute(&mut *db).await?;
+    sqlx::query("INSERT INTO fiscal_jobs(id,receiver_message_id,phase,correlation_id,actor_id,policy) VALUES(gen_random_uuid(),$1,'PREPARE_MR',$2,$3,$4)")
+        .bind(id).bind(scope.correlation).bind(scope.actor).bind(delivery::policy()?).execute(&mut *db).await?;
     scope.audit(db, id).await?;
     Ok((StatusCode::ACCEPTED, status(db, scope, id).await?))
 }
