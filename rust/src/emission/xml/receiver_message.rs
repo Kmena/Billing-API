@@ -8,7 +8,7 @@ pub(super) async fn append(
     company: Uuid,
     tenant: Uuid,
     kind: Kind,
-) -> Result<()> {
+) -> Result<(String, String)> {
     let mut order = doc["order"].clone();
     order.sort_all_objects();
     if payload::digest(&order) != doc["requestHash"]
@@ -78,5 +78,5 @@ pub(super) async fn append(
     xml.decimal("TotalFactura", total);
     xml.field("NumeroCedulaReceptor", buyer);
     xml.field("NumeroConsecutivoReceptor", sequence);
-    Ok(())
+    Ok((seller.to_owned(), row.try_get("seller_type")?))
 }

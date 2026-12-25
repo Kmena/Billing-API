@@ -1,6 +1,8 @@
 #![cfg(feature = "lab")]
 mod common;
 mod evidence;
+#[path = "evidence/signing.rs"]
+mod signing;
 mod xml;
 use axum::{
     body::{Body, to_bytes},
@@ -123,8 +125,9 @@ async fn reconciliation(db: &PgPool, buyer: &App, sale: &Value, evidence: &evide
         assert_eq!(comparable[&name], row, "{name}");
     }
     let first = snapshot(db).await;
-    assert_eq!(first.len(), 38);
-    assert_eq!(first["_sqlx_migrations"].0, 3);
+    assert_eq!(first.len(), 39);
+    assert_eq!(first["receiver_artifacts"].0, 0);
+    assert_eq!(first["_sqlx_migrations"].0, 4);
     migrate(db).await.unwrap();
     evidence.verify(db, "after migration replay").await;
     assert_eq!(first, snapshot(db).await);
@@ -158,7 +161,7 @@ async fn reconciliation(db: &PgPool, buyer: &App, sale: &Value, evidence: &evide
         .await,
         1
     );
-    println!("04 SQLx: identical row digests for 32 historical tables and 38 tables after replay");
+    println!("04 SQLx: identical row digests for 32 historical tables and 39 tables after replay");
 }
 
 async fn request(db: &PgPool, app: &App, route: &str, key: &str, body: &Value) -> (u16, Value) {
@@ -404,6 +407,11 @@ async fn decimal_evidence(db: &PgPool, authorized: &App, sale: &Value) {
 #[tokio::test]
 async fn emission() {
     let db = connect(5).await;
+    if let Ok(note) = std::env::var("QX_VC_NOTE") {
+        signing::preparation::probe(&db, note.parse().unwrap()).await;
+        db.close().await;
+        return;
+    }
     exec(&db, include_str!("legacy.sql")).await;
     let evidence = evidence::Evidence::seed(&db).await;
     let scopes = [
@@ -411,6 +419,8 @@ async fn emission() {
         "invoices:write",
         "credit-notes:write",
         "debit-notes:write",
+        "credit-notes:read",
+        "debit-notes:read",
         "receiver-messages:read",
         "receiver-messages:write",
     ];
@@ -469,6 +479,7 @@ async fn emission() {
     assert_eq!(separate["sequenceValue"], "7");
     review(&db, B, "INVOICE", (Some(7), Some(7), 8, true)).await;
     xml::check(&db, &rotated, &wrong, &sale).await;
+    signing::check(&db, &rotated, &wrong).await;
     let populated = snapshot(&db).await;
     migrate(&db).await.unwrap();
     evidence.verify(&db, "populated migration replay").await;
@@ -787,7 +798,11 @@ fn message(decision: &str, n: u32) -> Value {
         <NumeroCedulaEmisor>003101000002</NumeroCedulaEmisor><NumeroCedulaReceptor>003101000001</NumeroCedulaReceptor>
         <Mensaje>1</Mensaje><MontoTotalImpuesto>13.00000</MontoTotalImpuesto><TotalFactura>113</TotalFactura></MensajeHacienda>"#
     );
-    let mut order = json!({"invoiceXmlBase64":STANDARD.encode(fe),"invoiceAcceptanceXmlBase64":STANDARD.encode(mh),
+    let original = match n {
+        1..=3 | 11..=14 => std::env::var(format!("QX_INVOICE_{n}")).unwrap(),
+        _ => STANDARD.encode(fe),
+    };
+    let mut order = json!({"invoiceXmlBase64":original,"invoiceAcceptanceXmlBase64":STANDARD.encode(mh),
         "decision":decision,"authorizationId":format!("authorization-{n}")});
     if decision != "ACCEPT" {
         order["reason"] = json!("Entrega incompleta");

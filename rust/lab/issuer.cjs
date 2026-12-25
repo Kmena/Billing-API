@@ -12,7 +12,12 @@ disposable(async (lab) => {
   url.host = 'Qx-Suite:5432';
   const values = { QX_TEST_DB: url.href, QX_TEST_TOKEN: lab.BILLING_TEST_RUN_TOKEN };
   const emission = process.argv[2] === 'emission' ? require('./emission.cjs') : null;
-  if (emission) Object.assign(values, await emission.seed(lab));
+  if (emission) Object.assign(values, await emission.seed(lab), {
+    NODE_ENV: 'test',
+    CORRECTIVE_NOTES_STAG_ENABLED: 'false',
+    USE_REAL_HACIENDA: 'false',
+    EMAIL_USE_REAL: 'false',
+  });
   for (const company of ['a', 'b']) {
     const id = company.repeat(8) + '-0000-4000-a000-000000000001';
     for (const env of ['sandbox', 'production']) {
@@ -46,7 +51,8 @@ disposable(async (lab) => {
           '-w',
           '/src',
           ...Object.keys(values).flatMap((name) => ['-e', name]),
-          emission ? 'qx-billing-rust:05' : 'qx-billing-rust:02',
+          emission ? 'qx-billing-rust:06' : 'qx-billing-rust:02',
+          ...(emission ? ['python3', '-I', 'lab/certificates.py'] : []),
           'cargo',
           'test',
           '--release',
@@ -59,7 +65,7 @@ disposable(async (lab) => {
           '--',
           '--nocapture',
         ],
-        { env: { ...process.env, ...values }, encoding: 'utf8', timeout: 180000 },
+        { env: { ...process.env, ...values }, encoding: 'utf8', timeout: emission ? 300000 : 180000 },
         (error, stdout, stderr) =>
           resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr }),
       ),

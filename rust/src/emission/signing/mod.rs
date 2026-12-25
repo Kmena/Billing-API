@@ -1,0 +1,309 @@
+//! Local signing boundary. No HTTP input can specify arbitrary XML, secret
+//! references or the recipient. Only pending, previously authorized orders.
+mod engine;
+mod evidence;
+mod preparation;
+mod storage;
+use super::*;
+use storage::{File, Publication};
+use tokio::sync::Semaphore;
+use xml::Kind;
+
+static SLOTS: Semaphore = Semaphore::const_new(2);
+type Identity = (String, String);
+
+async fn identity(db: &mut PgConnection, tenant: Uuid, target: Target) -> Result<Identity> {
+    sqlx::query_as(
+        "SELECT identification_number, CASE identification_type WHEN 'FISICA' THEN '01'
+        WHEN 'JURIDICA' THEN '02' WHEN 'DIMEX' THEN '03' WHEN 'NITE' THEN '04' END
+        FROM companies WHERE id=$1 AND tenant_id=$2 AND status='ACTIVE' FOR SHARE",
+    )
+    .bind(target.company)
+    .bind(tenant)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(missing)
+}
+
+async fn audit(
+    db: &mut PgConnection,
+    tenant: Uuid,
+    target: Target,
+    actor: Option<Uuid>,
+    action: &str,
+    id: Uuid,
+    code: &str,
+) -> Result<()> {
+    sqlx::query("INSERT INTO audit_logs(id,tenant_id,company_id,api_key_id,actor,action,resource,event_class,metadata)
+        VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,'FISCAL_AUDIT',$7)")
+        .bind(tenant).bind(target.company).bind(actor)
+        .bind(actor.map_or_else(||"billing-worker".to_owned(),|id|format!("api-key:{id}")))
+        .bind(action).bind(id.to_string()).bind(json!({"result":code,"environment":target.environment.name()}))
+        .execute(db).await?;
+    Ok(())
+}
+
+/// Provisioner-only boundary, never mounted on the M2M router. Secrets must
+/// already exist at the v1 references for this company and fingerprint.
+pub async fn activate(pool: &PgPool, tenant: Uuid, target: Target, fp: &str) -> Result<Uuid> {
+    if !matches!(target.environment, Environment::Sandbox) {
+        return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
+    }
+    let _slot = SLOTS.acquire().await.unwrap();
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM companies WHERE id=$1 AND tenant_id=$2 FOR UPDATE")
+        .bind(target.company)
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+    let company = identity(&mut tx, tenant, target).await?;
+    let metadata = match engine::process(target, fp, &company, None).await {
+        Ok(data) => data,
+        Err(err) => {
+            audit(
+                &mut tx,
+                tenant,
+                target,
+                None,
+                "fiscal-certificate.activation-rejected",
+                target.company,
+                &err.code,
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(err);
+        }
+    };
+    let env = target.environment.name();
+    let previous:Option<(Uuid,Option<String>)>=sqlx::query_as("SELECT id,fingerprint_sha256 FROM fiscal_signing_certificates
+        WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND status='ACTIVE' FOR UPDATE")
+        .bind(tenant).bind(target.company).bind(env).fetch_optional(&mut *tx).await?;
+    if let Some((id, old)) = &previous {
+        if old.as_deref() == Some(fp) {
+            return Ok(*id);
+        }
+        sqlx::query("UPDATE fiscal_signing_certificates SET status='REPLACED',updated_at=timezone('UTC',clock_timestamp()) WHERE id=$1")
+            .bind(id).execute(&mut *tx).await?;
+    }
+    let base = format!("fiscal-certs/{}/{}", target.company, env.to_lowercase());
+    let id = Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO fiscal_signing_certificates(id,tenant_id,company_id,environment,status,certificate_type,
+        certificate_secret_reference,password_secret_reference,fingerprint_sha256,serial_number,subject_name,issuer_name,
+        valid_from,valid_to,extracted_identity_number,extracted_identity_type,active_from,updated_at)
+        VALUES($1,$2,$3,$4::text::"HaciendaEnvironment",'ACTIVE','HACIENDA_CRYPTOGRAPHIC_KEY',
+        $5,$6,$7,$8::jsonb->>'serial',$8::jsonb->>'subject',$8::jsonb->>'issuer',($8::jsonb->>'from')::timestamp,($8::jsonb->>'to')::timestamp,
+        $9,$10,timezone('UTC',clock_timestamp()),timezone('UTC',clock_timestamp()))"#)
+        .bind(id).bind(tenant).bind(target.company).bind(env)
+        .bind(format!("{base}/cert-{fp}")).bind(format!("{base}/pin-{fp}")).bind(fp)
+        .bind(metadata).bind(company.0).bind(company.1).execute(&mut *tx).await?;
+    if let Some((old, _)) = previous {
+        sqlx::query("UPDATE fiscal_signing_certificates SET replaced_by_id=$1 WHERE id=$2")
+            .bind(id)
+            .bind(old)
+            .execute(&mut *tx)
+            .await?;
+        audit(
+            &mut tx,
+            tenant,
+            target,
+            None,
+            "fiscal-certificate.replaced",
+            old,
+            "REPLACED",
+        )
+        .await?;
+    }
+    audit(
+        &mut tx,
+        tenant,
+        target,
+        None,
+        "fiscal-certificate.activated",
+        id,
+        "ACTIVE",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub struct Signed {
+    pub bytes: Vec<u8>,
+    pub certificate: Uuid,
+    pub digest: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Document {
+    tenant: Uuid,
+    target: Target,
+    id: Uuid,
+    kind: Kind,
+}
+impl Document {
+    fn mr(self) -> bool {
+        matches!(self.kind, Kind::Accept | Kind::Partial | Kind::Reject)
+    }
+    fn ty(self) -> &'static str {
+        self.kind.operation("").policy().2.unwrap()
+    }
+    async fn lock(self, db: &mut PgConnection) -> Result<(String, String)> {
+        let sql = if self.mr() {
+            "SELECT invoice_key,receiver_sequence FROM receiver_messages WHERE id=$1 AND tenant_id=$2
+            AND company_id=$3 AND environment::text=$4 AND 'RECEIVER_'||decision=$5 FOR UPDATE"
+        } else {
+            "SELECT clave,consecutive FROM fiscal_documents WHERE id=$1 AND tenant_id=$2
+            AND company_id=$3 AND environment::text=$4 AND type::text=$5 AND disposed_at IS NULL FOR UPDATE"
+        };
+        sqlx::query_as(sql)
+            .bind(self.id)
+            .bind(self.tenant)
+            .bind(self.target.company)
+            .bind(self.target.environment.name())
+            .bind(self.ty())
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(missing)
+    }
+}
+
+/// Sign once. A retry resolves the stored bytes after authorization even if
+/// the original certificate is no longer active.
+pub async fn sign(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    target: Target,
+    kind: Kind,
+    id: Uuid,
+) -> Result<Signed> {
+    let key = auth::authenticate(headers, pool)
+        .await
+        .map_err(|e| Denied::new(e.status().as_u16(), e.code))?;
+    let _slot = SLOTS.acquire().await.unwrap();
+    let mut tx = pool.begin().await?;
+    let mut event = Event::new();
+    let op = kind.operation("");
+    sqlx::query("SELECT c.id FROM api_keys k JOIN tenants t ON t.id=k.tenant_id
+        JOIN api_key_companies a ON a.api_key_id=k.id JOIN companies c ON c.id=a.company_id AND c.tenant_id=t.id
+        WHERE k.id=$1 AND c.id=$2 FOR SHARE OF c,t,k,a").bind(key.id).bind(target.company).execute(&mut *tx).await?;
+    let grant = access::authorize(&mut tx, &key, target, op, &mut event).await;
+    event.record(&mut tx, target, op, &grant).await?;
+    let allowed = match grant {
+        Ok(a) => a,
+        Err(e) => {
+            tx.commit().await?;
+            return Err(e);
+        }
+    };
+    let doc = Document {
+        tenant: allowed.tenant,
+        target,
+        id,
+        kind,
+    };
+    doc.lock(&mut tx).await?;
+    let status = doc.preparation_status(&mut tx).await?;
+    if let Some(stored) = doc.existing(&mut tx).await? {
+        doc.promote_verified_credit(&mut tx, status).await?;
+        tx.commit().await?;
+        return Ok(stored);
+    }
+    let mut files = Publication::default();
+    let result = doc
+        .generate(&mut tx, allowed, &mut event, &mut files, status)
+        .await;
+    match result {
+        Ok(data) => {
+            access::authorize(&mut tx, &key, target, op, &mut event).await?;
+            audit(
+                &mut tx,
+                doc.tenant,
+                target,
+                Some(key.id),
+                "fiscal-xml.signed",
+                id,
+                "VERIFIED",
+            )
+            .await?;
+            let xid = files.seal(&mut tx).await?;
+            if let Err(err) = tx.commit().await {
+                if let Ok(mut connection) = pool.acquire().await {
+                    files.resolve(&mut connection, &xid).await;
+                }
+                return Err(err.into());
+            }
+            Ok(data)
+        }
+        Err(err) => {
+            tx.rollback().await?;
+            let mut db = pool.acquire().await?;
+            audit(
+                &mut db,
+                doc.tenant,
+                target,
+                Some(key.id),
+                "fiscal-xml.signing-rejected",
+                id,
+                &err.code,
+            )
+            .await?;
+            Err(err)
+        }
+    }
+}
+
+impl Document {
+    async fn generate(
+        self,
+        db: &mut PgConnection,
+        allowed: Allowed,
+        event: &mut Event,
+        files: &mut Publication,
+        status: &'static str,
+    ) -> Result<Signed> {
+        let company = identity(db, self.tenant, self.target).await?;
+        let (certificate,fp):(Uuid,String)=sqlx::query_as("SELECT id,coalesce(fingerprint_sha256,'') FROM fiscal_signing_certificates
+            WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND status='ACTIVE' FOR SHARE")
+            .bind(self.tenant).bind(self.target.company).bind(self.target.environment.name()).fetch_optional(&mut *db)
+            .await?.ok_or_else(||Denied::new(422,"ACTIVE_CERTIFICATE_MISSING"))?;
+        let (_, rendered) =
+            xml::render(db, allowed, self.target, self.kind, self.id, event).await?;
+        if self.mr() {
+            let supplier = rendered
+                .supplier
+                .ok_or_else(|| Denied::new(422, "SUPPLIER_SIGNATURE_MISSING"))?;
+            engine::verify_supplier(&supplier).await?;
+        }
+        let original = rendered.bytes;
+        let prior = self.prior(db, &original).await?;
+        xml::validation::validate(self.kind, &original).await?;
+        let output = engine::process(self.target, &fp, &company, Some(&original)).await?;
+        let signed = text(&output, "signed")?;
+        xml::validation::signed(self.kind, signed).await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT timezone('UTC',clock_timestamp())<least(valid_to,$2::text::timestamp)
+            FROM fiscal_signing_certificates WHERE id=$1",
+        )
+        .bind(certificate)
+        .bind(text(&output, "to")?)
+        .fetch_one(&mut *db)
+        .await?;
+        if !valid {
+            return Err(Denied::new(422, "CERTIFICATE_EXPIRED"));
+        }
+        let unsigned = match prior {
+            Some(previous) => previous,
+            None => files.store(original.as_bytes())?,
+        };
+        let file = files.store(signed.as_bytes())?;
+        self.persist(db, &file, Some((certificate, &unsigned, status)))
+            .await?;
+        Ok(Signed {
+            certificate,
+            bytes: signed.as_bytes().to_vec(),
+            digest: file.digest,
+        })
+    }
+}
+pub use evidence::record_response;
+pub(super) use evidence::{Output, read};

@@ -18,6 +18,10 @@ LEFT JOIN fiscal_documents src ON src.id=d.source_fiscal_document_id AND src.com
     AND src.issuer_snapshot->>'identificationNumber'=c.identification_number
     AND to_char(src.issue_date,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')=d.reference_snapshot->>'issueDate'
 WHERE d.id=$1 AND d.tenant_id=$2 AND d.company_id=$3 AND d.environment::text=$4 AND d.type::text=$5
-    AND d.status='READY_FOR_XML' AND d.disposed_at IS NULL AND (d.type='INVOICE' OR src.id IS NOT NULL)
+    AND (d.status='READY_FOR_XML' OR (d.type='INVOICE' AND d.status IN ('XML_GENERATED','SIGNED','XML_VALIDATED')
+        AND EXISTS (SELECT FROM fiscal_xml_artifacts x WHERE x.fiscal_document_id=d.id
+            AND x.tenant_id=d.tenant_id AND x.company_id=d.company_id AND x.environment=d.environment
+            AND x.document_type=d.type AND x.schema_version='v4.4' AND x.xml_profile_version='serializer-v1')))
+    AND d.disposed_at IS NULL AND (d.type='INVOICE' OR src.id IS NOT NULL)
     AND NOT EXISTS (SELECT FROM fiscal_xml_artifacts a WHERE a.fiscal_document_id=d.id
         AND a.signed_xml_storage_key IS NOT NULL)

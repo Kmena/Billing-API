@@ -106,6 +106,7 @@ Desde el worktree, una vez preparada la imagen y los volúmenes de 02, ejecutar 
 
 ```powershell
 docker build -t qx-billing-rust:05 -f scripts/qq05-rust.Dockerfile .
+docker build -t qx-billing-rust:06 -f scripts/qq06-rust.Dockerfile .
 docker run --rm --network none -v "$((Resolve-Path rust).Path):/src:ro" -v qx-billing-cargo:/usr/local/cargo -v qx-billing-target:/target -w /src -e CARGO_TARGET_DIR=/target qx-billing-rust:05 cargo test --features lab --lib --release --offline --locked
 if ($env:DATABASE_URL -or $env:QX_ADMIN_PASSWORD) { throw 'Conexiones heredadas' }
 node --env-file=.env.qubix.local rust/lab/issuer.cjs emission
@@ -116,6 +117,38 @@ node --env-file=.env.qubix.local rust/lab/issuer.cjs emission
 En el receptor v1, `name` sigue siendo obligatorio aunque se haya declarado `legalName` para el XML. La FE exige un correo de texto. La actividad opcional, los códigos de ubicación, el barrio y el nombre comercial admiten números o texto. Se conservan los ceros iniciales del texto y los tipos de la orden almacenada. Una ubicación parcial bloquea la preparación.
 
 El laboratorio comprueba el DTO, el servicio y la fila persistida. Para las tres variantes de nombre, actividad y provincia comprueba también que agregar un hijo antes del cierre de la raíz produce un error. Otras quince facturas cubren presencia, ausencia y longitud de Barrio y NombreComercial. El [control de referencia sin red](lab/receiver_cases.py) ejecuta el mismo validador instalado en un proceso nuevo por XML. Un valor demasiado corto bloquea localmente la preparación con 422.
+
+## 06 · Firma y evidencia
+
+La integración de emisión ahora requiere [la imagen 06](../scripts/qq06-rust.Dockerfile) construida sobre 05. Añade paquetes mantenidos por Debian 12, la política v4.4 ya versionada y [el firmador](signing/xades.py). El proceso Rust envía por tubería el P12 y el PIN del proveedor de entorno de 03. Comprueba el SHA-256 del P12, la clave RSA de 2048 o 4096 bits, la vigencia y la identidad fiscal del titular. Para MR esa identidad es la del comprador. El aprovisionador conserva la responsabilidad de custodiar y revocar los secretos. La función interna `signing::activate` valida una huella ya aprovisionada en SANDBOX y registra el relevo en una sola transacción.
+
+El [Anexo 2 de Hacienda](https://www.hacienda.go.cr/docs/ANEXOS_Y_ESTRUCTURAS_V4.4.pdf#page=84) y el contrato STAG fijan el perfil XAdES-EPES enveloped. libxmlsec procesa XPath, canonicalización exclusiva, dos referencias SHA-256 y firma RSA-SHA256. La identificación del certificado sigue el ejemplo de la página 88. [El verificador independiente JSR 105](signing/Verify.java) recibe únicamente el certificado público y los dos XML. Comprueba la política, las referencias, la firma y la igualdad del contenido fiscal. Se valida luego el XML firmado con XSD 1.1 estricto. El firmador Nest se conserva intacto.
+
+El router de emisión expone `POST /api/v1/fiscal-documents/{id}/prepare-xml` para FE y, con la opción lab, para las notas. Las evidencias se leen en las rutas de empresa y ambiente de 04. Para invoices, credit-notes y debit-notes se usa `GET {recurso}/{id}/artifacts` y `GET {recurso}/{id}/artifacts/{artifactId}/download` con el permiso de lectura de cada recurso. Para MR se usa `GET receiver-messages/{id}/artifacts/{kind}` según el anexo OpenAPI. La consulta muestra los tipos disponibles. El almacenamiento local requiere `LOCAL_STORAGE_PATH` y respeta `LOCAL_STORAGE_REQUIRED_MARKER`. El conector verifica tamaño y huella antes de servir bytes. Las claves internas permanecen privadas. La migración 0601 incorpora la tabla número 39, `receiver_artifacts`, vinculada exclusivamente al MR. El piloto de lecturas continúa aislado.
+
+El [ensayo](tests/evidence/signing.rs) reutiliza la integración de emisión indicada en 05. El lanzador [certificates.py](lab/certificates.py) crea material efímero en el contenedor y un almacén temporal. Se prueban las seis órdenes, la rotación, los fallos de credenciales, los accesos cruzados y la relectura posterior al vencimiento. La interfaz interna `record_response` recibe el resultado simulado con el identificador de operación y el consecutivo ya resueltos por el trabajador. Conserva los bytes sin decidir el estado ni realizar llamadas a Hacienda. El ensayo no establece confianza en certificados de producción ni habilita envíos.
+
+### 06-R1-A · Factura de proveedor
+
+La reserva conserva los bytes originales y el cotejo con la aceptación de la FE. Al firmar un MR, el trabajador recupera ese mismo XML de la orden bloqueada. Antes de solicitar la firma de la compradora, comprueba la firma XAdES del proveedor con JSR 105, el perfil y la política, el XSD firmado y la identidad fiscal del emisor mediante el tipo y número obtenidos de la misma factura. Una orden guardada sin firma verificable queda bloqueada localmente. El fallo no representa una respuesta de Hacienda.
+
+En SANDBOX el servidor fija la confianza en certificados públicos concretos mediante `BILLING_SUPPLIER_CERT_SHA256`, una lista de huellas SHA-256 del DER en hexadecimal minúsculo separadas por comas. Si falta la configuración, se bloquea la firma del MR. Los datos de la orden no configuran la confianza. En el ensayo, [el lanzador](lab/certificates.py) genera un proveedor B y un segundo titular C para el control de identidad, fija sus dos huellas y deja fuera una tercera hoja con la identificación de B. No entrega los P12 ni los PIN de estos proveedores al proceso Rust. Se usan únicamente datos sintéticos dentro del contenedor.
+
+La [prueba VA](tests/evidence/signing.rs) cubre las tres decisiones sobre FE firmadas, el original sin firma, el detalle modificado tras firmar, el titular C en una factura que declara B y una firma fuera de la lista de confianza. Los cuatro errores se comprueban después de persistir la orden y su trabajo. Se cotejan tablas, auditoría y archivos antes y después.
+
+### 06-R1-B · Continuar una preparación v1
+
+La FE puede continuar en READY_FOR_XML o, con su intento pendiente de `v4.4/serializer-v1`, en XML_GENERATED, XML_VALIDATED o SIGNED. La preparación bloquea el documento y el intento, compara el XML original y su SHA-256 con la reconstrucción y conserva la clave de almacenamiento. Una discrepancia bloquea la firma. Al completar, actualiza la misma fila y suma un intento. Una repetición autorizada devuelve la evidencia verificada ya existente.
+
+El almacén registra los archivos nuevos de cada transacción de firma o respuesta. En una reversión elimina únicamente los enlaces que creó, verificando el dispositivo y el inodo. Si falla la confirmación de PostgreSQL, consulta el estado de la transacción antes de limpiar. Si el estado queda indeterminado, conserva los archivos para evitar borrar una operación confirmada. El [ensayo de reanudación](tests/evidence/resume.rs) compara IDs, contadores, archivos, auditoría y descargas en dos conexiones y provoca errores SQL durante la escritura y la confirmación.
+
+### 06-R1-C · Preparación v1
+
+En el router de ensayo, `POST /api/v1/fiscal-documents/{id}/prepare-xml` responde 201 al preparar, reanudar o repetir con éxito. Devuelve el identificador de documento y de artefacto, estado, versión de esquema, ambas huellas, fechas UTC de firma y verificación e identificador del certificado. El estado de la FE es READY_TO_SUBMIT. La interfaz no solicita entrega ni crea envíos.
+
+La [habilitación de notas](src/emission/signing/preparation.rs) se comprueba también al recuperar una firma. Requiere la compilación `lab` y SANDBOX. La integración usa `NODE_ENV=test`, proveedores simulados y la habilitación de NC desactivada. NC y ND quedan en XML_VALIDATED. Una NC total puede pasar a READY_TO_SUBMIT cuando cumple la habilitación de referencia y coincide con la FE aceptada. Si la firma ya existe, se conserva al cambiar de estado. La ND nunca obtiene esa excepción.
+
+El ensayo contrasta [ocho configuraciones](tests/evidence/notes.json) con la función de STAG en un contexto aislado sin clientes de red. Los valores de esa matriz solo se usan para evaluar condiciones. Los procesos que prueban la promoción y la denegación HTTP tienen proveedores simulados y carecen de secretos de firma. La ruta permanece fuera del piloto de lectura.
 
 ## Evidencia del piloto de lectura
 

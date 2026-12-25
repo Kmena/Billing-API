@@ -17,6 +17,26 @@ pub trait SecretProvider {
 
 pub struct EnvironmentSecrets;
 
+impl EnvironmentSecrets {
+    pub(crate) fn signing_material(&self, target: Target, fp: &str) -> Option<(String, String)> {
+        let base = format!(
+            "fiscal-certs/{}/{}",
+            target.company,
+            target.environment.name().to_ascii_lowercase()
+        );
+        let cert = format!("{base}/cert-{fp}");
+        let pin = format!("{base}/pin-{fp}");
+        if !signing_available(target, Some(fp), Some(&cert), Some(&pin), self) {
+            return None;
+        }
+        let data: Value = serde_json::from_str(&std::env::var(cert).ok()?).ok()?;
+        Some((
+            data["pkcs12Base64"].as_str()?.to_owned(),
+            std::env::var(pin).ok()?,
+        ))
+    }
+}
+
 impl SecretProvider for EnvironmentSecrets {
     fn available(&self, kind: SecretKind, reference: &str) -> bool {
         let Ok(value) = std::env::var(reference) else {

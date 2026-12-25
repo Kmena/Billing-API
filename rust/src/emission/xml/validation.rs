@@ -16,11 +16,19 @@ fn unavailable() -> Denied {
     Denied::new(503, "FISCAL_XML_VALIDATOR_UNAVAILABLE")
 }
 
-pub(super) async fn validate(kind: Kind, xml: &str) -> Result<()> {
+pub(in crate::emission) async fn validate(kind: Kind, xml: &str) -> Result<()> {
     run(PYTHON, kind, xml, LIMIT).await
 }
 
+pub(in crate::emission) async fn signed(kind: Kind, xml: &str) -> Result<()> {
+    invoke(PYTHON, kind, xml, LIMIT, "validate").await
+}
+
 async fn run(python: &str, kind: Kind, xml: &str, limit: Duration) -> Result<()> {
+    invoke(python, kind, xml, limit, "validate-unsigned").await
+}
+
+async fn invoke(python: &str, kind: Kind, xml: &str, limit: Duration, mode: &str) -> Result<()> {
     // No shell, credentials, inherited paths or temporary document files.
     // Bound concurrency, elapsed time and output. Cancellation drops the
     // subprocess with kill_on_drop, including stalled writes to its stdin.
@@ -32,7 +40,7 @@ async fn run(python: &str, kind: Kind, xml: &str, limit: Duration) -> Result<()>
             .args([
                 "-I",
                 "/opt/billing/xmlschema-validator.py",
-                "validate-unsigned",
+                mode,
                 &schema,
                 "-",
             ])

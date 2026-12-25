@@ -871,6 +871,35 @@ CREATE UNIQUE INDEX hacienda_connections_company_env_unique ON public.hacienda_c
 CREATE UNIQUE INDEX hacienda_connections_pkey ON public.hacienda_connections USING btree (id)
 ~~~
 
+## receiver_artifacts · SQLx
+
+~~~sql
+SQLx -> id uuid NOT NULL
+SQLx -> tenant_id uuid NOT NULL
+SQLx -> company_id uuid NOT NULL
+SQLx -> environment "HaciendaEnvironment" NOT NULL
+SQLx -> message_id uuid NOT NULL
+SQLx -> kind text NOT NULL
+SQLx -> storage_key text NOT NULL
+SQLx -> sha256 character(64) NOT NULL
+SQLx -> size_bytes integer NOT NULL
+SQLx -> signing_certificate_id uuid NULL
+SQLx -> unsigned_xml_storage_key text NULL
+SQLx -> unsigned_xml_sha256 character(64) NULL
+SQLx -> created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
+CHECK ((((kind = 'SIGNED_XML'::text) AND (num_nonnulls(signing_certificate_id, unsigned_xml_storage_key, unsigned_xml_sha256) = 3)) OR ((kind = 'HACIENDA_RESPONSE_XML'::text) AND (num_nonnulls(signing_certificate_id, unsigned_xml_storage_key, unsigned_xml_sha256) = 0))))
+CHECK ((kind = ANY (ARRAY['SIGNED_XML'::text, 'HACIENDA_RESPONSE_XML'::text])))
+CHECK ((size_bytes > 0))
+FOREIGN KEY (signing_certificate_id) REFERENCES fiscal_signing_certificates(id)
+FOREIGN KEY (tenant_id, company_id, environment, message_id) REFERENCES receiver_messages(tenant_id, company_id, environment, id)
+PRIMARY KEY (id)
+UNIQUE (message_id, kind)
+UNIQUE (storage_key)
+CREATE UNIQUE INDEX receiver_artifacts_message_id_kind_key ON public.receiver_artifacts USING btree (message_id, kind)
+CREATE UNIQUE INDEX receiver_artifacts_pkey ON public.receiver_artifacts USING btree (id)
+CREATE UNIQUE INDEX receiver_artifacts_storage_key_key ON public.receiver_artifacts USING btree (storage_key)
+~~~
+
 ## receiver_message_keys · SQLx
 
 ~~~sql

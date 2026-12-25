@@ -1,0 +1,20 @@
+{
+  "defaults": {
+    "NODE_ENV": "production",
+    "CORRECTIVE_NOTES_STAG_ENABLED": "true",
+    "USE_REAL_HACIENDA": "true",
+    "EMAIL_USE_REAL": "false",
+    "HACIENDA_RECEPCION_SANDBOX_BASE_URL": "https://api-sandbox.comprobanteselectronicos.go.cr/recepcion/v1",
+    "HACIENDA_RECEPCION_PRODUCTION_BASE_URL": "https://127.0.0.1:9/"
+  },
+  "cases": [
+    ["lab", {"NODE_ENV":"test","CORRECTIVE_NOTES_STAG_ENABLED":"false","USE_REAL_HACIENDA":"false"}, "XML_VALIDATED", "XML_VALIDATED"],
+    ["lab-credit", {"NODE_ENV":"test","USE_REAL_HACIENDA":"false"}, "READY_TO_SUBMIT", "XML_VALIDATED"],
+    ["stag", {}, "READY_TO_SUBMIT", null],
+    ["disabled", {"CORRECTIVE_NOTES_STAG_ENABLED":"false"}, null, null],
+    ["simulated", {"USE_REAL_HACIENDA":"false"}, null, null],
+    ["email", {"EMAIL_USE_REAL":"true"}, null, null],
+    ["sandbox-url", {"HACIENDA_RECEPCION_SANDBOX_BASE_URL":"https://example.invalid/"}, null, null],
+    ["production-url", {"HACIENDA_RECEPCION_PRODUCTION_BASE_URL":"https://example.invalid/"}, null, null]
+  ]
+}

@@ -1,0 +1,142 @@
+//! The local object store is shared with v1. Publish complete files only.
+//! New keys are opaque and immutable. Old keys are resolved below the root.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+};
+
+fn unavailable() -> Denied {
+    Denied::new(503, "FISCAL_STORAGE_NOT_READY")
+}
+fn root() -> Result<PathBuf> {
+    let path = std::env::var_os("LOCAL_STORAGE_PATH").ok_or_else(unavailable)?;
+    let root = fs::canonicalize(path).map_err(|_| unavailable())?;
+    if !root.is_dir() || std::env::var_os("STORAGE_TYPE").is_some_and(|v| v != "local") {
+        return Err(unavailable());
+    }
+    if let Some(marker) = std::env::var_os("LOCAL_STORAGE_REQUIRED_MARKER") {
+        let path = root.join(marker);
+        if !path.is_file()
+            || !fs::canonicalize(path)
+                .map_err(|_| unavailable())?
+                .starts_with(&root)
+        {
+            return Err(unavailable());
+        }
+    }
+    Ok(root)
+}
+pub(super) struct File {
+    pub key: String,
+    pub digest: String,
+    pub size: i32,
+}
+// A transaction owns only the files it actually linked. Never take
+// ownership of a file from a previous attempt or an existing storage key.
+#[derive(Default)]
+pub(super) struct Publication {
+    created: Vec<(PathBuf, fs::Metadata)>,
+    committing: bool,
+}
+
+impl Publication {
+    pub fn store(&mut self, bytes: &[u8]) -> Result<File> {
+        let root = root()?;
+        let key = format!("{}.xml", Uuid::new_v4());
+        let pending = root.join(format!(".{key}.tmp"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)
+            .map_err(|_| unavailable())?;
+        let published = file
+            .write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| file.metadata())
+            .and_then(|meta| {
+                let path = root.join(&key);
+                fs::hard_link(&pending, &path)?;
+                self.created.push((path, meta));
+                Ok(())
+            });
+        fs::remove_file(pending).map_err(|_| unavailable())?;
+        published.map_err(|_| unavailable())?;
+        fs::File::open(root)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| unavailable())?;
+        let object = File {
+            key,
+            digest: format!("{:x}", Sha256::digest(bytes)),
+            size: bytes.len() as i32,
+        };
+        object.read()?;
+        Ok(object)
+    }
+
+    // A lost COMMIT response does not establish that the transaction failed.
+    // Retain files by default once COMMIT can have reached PostgreSQL.
+    pub async fn seal(&mut self, db: &mut PgConnection) -> Result<String> {
+        let xid = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+            .fetch_one(db)
+            .await?;
+        self.committing = true;
+        Ok(xid)
+    }
+
+    pub async fn resolve(&mut self, db: &mut PgConnection, xid: &str) {
+        let aborted =
+            sqlx::query_scalar::<_, bool>("SELECT pg_xact_status($1::text::xid8)='aborted'")
+                .bind(xid)
+                .fetch_one(db)
+                .await
+                .unwrap_or(false);
+        self.committing = !aborted;
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        if self.committing {
+            return;
+        }
+        for (path, original) in &self.created {
+            if fs::symlink_metadata(path).is_ok_and(|actual| {
+                actual.dev() == original.dev() && actual.ino() == original.ino()
+            }) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+impl File {
+    pub fn read(&self) -> Result<Vec<u8>> {
+        let root = root()?;
+        if !(1..=16 * 1024 * 1024).contains(&self.size)
+            || !Path::new(&self.key)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(unavailable());
+        }
+        let path = root.join(&self.key);
+        if fs::canonicalize(&path).map_err(|_| unavailable())? != path || !path.is_file() {
+            return Err(unavailable());
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|f| f.take(self.size as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|_| unavailable())?;
+        if bytes.len() != self.size as usize
+            || format!("{:x}", Sha256::digest(&bytes)) != self.digest
+        {
+            return Err(Denied::new(503, "FISCAL_ARTIFACT_INTEGRITY_FAILED"));
+        }
+        Ok(bytes)
+    }
+}

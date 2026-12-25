@@ -49,6 +49,8 @@ pub enum Operation<'a> {
     ReadReceiverMessage,
     ReadInvoiceSubmission,
     ReadInvoiceArtifact,
+    ReadCreditArtifact,
+    ReadDebitArtifact,
     ReadInvoiceIdentity,
 }
 
@@ -83,6 +85,8 @@ impl Operation<'_> {
             Self::ReadReceiverMessage => ("receiver-message.read", "receiver-messages:read", None),
             Self::ReadInvoiceSubmission => ("invoice.submission.read", "invoices:write", None),
             Self::ReadInvoiceArtifact => ("invoice.artifact.read", "invoices:read", None),
+            Self::ReadCreditArtifact => ("credit-note.artifact.read", "credit-notes:read", None),
+            Self::ReadDebitArtifact => ("debit-note.artifact.read", "debit-notes:read", None),
             Self::ReadInvoiceIdentity => ("invoice.identity.read", "invoices:read", None),
         }
     }

@@ -15,9 +15,19 @@ pub fn router(pool: PgPool) -> Router {
         .route("/identity-by-idempotency", get(lookup))
         .route("/identity-by-fiscal-evidence", post(evidence))
         .route("/receiver-messages/{id}", get(status))
+        .route("/{resource}/{id}/artifacts", get(artifacts))
+        .route(
+            "/{resource}/{id}/artifacts/{artifact}/download",
+            get(artifacts),
+        )
+        .route("/receiver-messages/{id}/artifacts/{kind}", get(artifacts))
         .route("/{resource}", post(create));
     Router::new()
         .route("/api/v1/invoices", post(create))
+        .route(
+            "/api/v1/fiscal-documents/{id}/prepare-xml",
+            post(prepare_xml),
+        )
         .nest(
             "/api/v1/companies/{company}/fiscal-documents/{environment}",
             resources,
@@ -210,4 +220,86 @@ async fn status(State(pool): State<PgPool>, Path(path): Params, headers: HeaderM
     }
     .await;
     response(id, result, true)
+}
+
+async fn prepare_xml(
+    State(pool): State<PgPool>,
+    Path(path): Params,
+    headers: HeaderMap,
+) -> Response {
+    let result=async{
+        let id=uuid(&path["id"])?;
+        let key=auth::authenticate(&headers,&pool).await.map_err(|e|Denied::new(e.status().as_u16(),e.code))?;
+        let (company,environment,ty):(Uuid,String,String)=sqlx::query_as("SELECT d.company_id,d.environment::text,d.type::text
+            FROM fiscal_documents d JOIN api_keys k ON k.tenant_id=d.tenant_id JOIN api_key_companies a
+            ON a.api_key_id=k.id AND a.company_id=d.company_id WHERE d.id=$1 AND k.id=$2")
+            .bind(id).bind(key.id).fetch_optional(&pool).await?.ok_or_else(missing)?;
+        let kind=match ty.as_str(){
+            "INVOICE"=>xml::Kind::Invoice,"CREDIT_NOTE"=>xml::Kind::CreditNote,
+            "DEBIT_NOTE"=>xml::Kind::DebitNote,_=>return Err(missing())
+        };
+        let signed=signing::sign(&pool,&headers,target(&company.to_string(),&environment)?,kind,id).await?;
+        let value=sqlx::query_scalar(r#"SELECT jsonb_build_object('fiscalDocumentId',d.id,'status',d.status,
+            'artifactId',x.id,'schemaVersion',x.schema_version,'unsignedXmlSha256',x.unsigned_xml_sha256,
+            'signedXmlSha256',x.signed_xml_sha256,'signedAt',to_char(x.signed_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'signatureVerifiedAt',to_char(x.signature_verified_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'certificateId',x.signing_certificate_id) FROM fiscal_xml_artifacts x
+            JOIN fiscal_documents d ON d.id=x.fiscal_document_id AND d.tenant_id=x.tenant_id
+            AND d.company_id=x.company_id AND d.environment=x.environment AND d.type=x.document_type
+            WHERE d.id=$1 AND x.signed_xml_sha256=$2 AND x.signing_certificate_id=$3
+            AND x.schema_version='v4.4' AND x.xml_profile_version='serializer-v1'"#)
+            .bind(id).bind(signed.digest).bind(signed.certificate).fetch_one(&pool).await?;
+        Ok((StatusCode::CREATED,value))
+    }.await;
+    response(correlation(&headers), result, false)
+}
+
+async fn artifacts(State(pool): State<PgPool>, Path(path): Params, headers: HeaderMap) -> Response {
+    let correlation = correlation(&headers);
+    let mr = path.contains_key("kind");
+    let result = async {
+        let resource = path
+            .get("resource")
+            .map(String::as_str)
+            .unwrap_or("receiver-messages");
+        if !mr && resource == "receiver-messages" {
+            return Err(missing());
+        }
+        signing::read(
+            &pool,
+            &headers,
+            scoped(&path)?,
+            resource,
+            uuid(&path["id"])?,
+            path.get("kind")
+                .or_else(|| path.get("artifact"))
+                .map(String::as_str),
+        )
+        .await
+    }
+    .await;
+    let mut reply = match result {
+        Ok(signing::Output::Download(name, bytes)) => (
+            [
+                ("content-type", "application/xml".to_string()),
+                (
+                    "content-disposition",
+                    format!("attachment; filename=\"{name}\""),
+                ),
+                ("x-correlation-id", correlation.to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(signing::Output::Index(items)) => response(
+            correlation,
+            Ok((StatusCode::OK, Value::Array(items))),
+            false,
+        ),
+        Err(error) => response(correlation, Err(error), mr),
+    };
+    reply
+        .headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    reply
 }

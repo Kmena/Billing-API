@@ -167,7 +167,32 @@ async function historicalOrders(prisma, service, apiKeyId) {
   };
 }
 
+function verifyNoteGate() {
+  // Evaluate only the pure gate from the pinned source. Each case has an
+  // isolated environment, with no worker, client, require or network APIs.
+  const ts = fromRoot('typescript');
+  const source = fs.readFileSync(path.join(root, prefix, 'domain/corrective-stag-gate.ts'), 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const { defaults, cases } = require('../tests/evidence/notes.json');
+  for (const [name, overrides, credit, debit] of cases) {
+    const env = { ...defaults, ...overrides };
+    const context = { exports: {}, process: { env } };
+    require('node:vm').runInNewContext(outputText, context, { timeout: 1000 });
+    const { correctiveStagAllowed } = context.exports;
+    for (const [type, expected] of [['CREDIT_NOTE', credit], ['DEBIT_NOTE', debit]]) {
+      assert.equal(correctiveStagAllowed(type, 'PRODUCTION'), false, name);
+      const promoted = type === 'CREDIT_NOTE' && env.CORRECTIVE_NOTES_STAG_ENABLED === 'true';
+      const status = promoted ? 'READY_TO_SUBMIT' : 'XML_VALIDATED';
+      assert.equal(correctiveStagAllowed(type, 'SANDBOX') ? status : null, expected, name);
+    }
+  }
+  console.log('VC STAG isolated note gate checked', cases.length, 'configurations, both environments');
+}
+
 async function seed(lab) {
+  verifyNoteGate();
   Object.assign(process.env, {
     NODE_ENV: 'test',
     USE_REAL_HACIENDA: 'false',

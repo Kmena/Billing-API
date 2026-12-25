@@ -15,7 +15,9 @@ pub fn decode(body: &Value, name: &str) -> Result<String> {
 pub async fn status(db: &mut PgConnection, scope: &Scope<'_>, id: Uuid) -> Result<Value> {
     sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('operationId',id,'invoiceKey',invoice_key,
         'receiverSequence',receiver_sequence,'decision',decision,'reason',reason,'deliveryStatus',delivery_status,
-        'haciendaStatus',hacienda_status,'artifacts','[]'::jsonb)) FROM receiver_messages
+        'haciendaStatus',hacienda_status,'artifacts',coalesce((SELECT jsonb_agg(a.kind ORDER BY a.created_at,a.kind DESC)
+        FROM receiver_artifacts a WHERE a.message_id=m.id AND a.company_id=m.company_id
+        AND a.tenant_id=m.tenant_id AND a.environment=m.environment),'[]'::jsonb))) FROM receiver_messages m
         WHERE id=$1 AND tenant_id=$2 AND company_id=$3 AND environment::text=$4")
         .bind(id).bind(scope.tenant).bind(scope.company()).bind(scope.env()).fetch_optional(db).await?.ok_or_else(missing)
 }

@@ -2,7 +2,7 @@
 //! or state transition is implied by preparation.
 mod receiver_message;
 mod sales;
-mod validation;
+pub(super) mod validation;
 use super::*;
 use access::Decision;
 use chrono::{DateTime, TimeDelta};
@@ -20,7 +20,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn operation(self, invoice_xml: &str) -> Operation<'_> {
+    pub(super) fn operation(self, invoice_xml: &str) -> Operation<'_> {
         let decision = match self {
             Self::Invoice => return Operation::Invoice,
             Self::CreditNote => return Operation::CreditNote,
@@ -131,69 +131,100 @@ pub async fn prepare(
         .await?;
     let mut event = Event::new();
     let op = kind.operation("");
-    let mut xml = Xml::new(kind);
+    let mut bytes = String::new();
     let grant = async {
         let key = key.map_err(|e| Denied::new(e.status().as_u16(), e.code))?;
         let allowed = access::authorize(&mut tx, &key, target, op, &mut event).await?;
-        if !matches!(target.environment, Environment::Sandbox)
-            || (matches!(kind, Kind::CreditNote | Kind::DebitNote) && !cfg!(feature = "lab"))
-        {
-            return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
-        }
-        let tenant = allowed.tenant;
-        let receiver = matches!(op, Operation::Respond { .. });
-        let doc: Value = sqlx::query_scalar(if receiver {
-            include_str!("message.sql")
-        } else {
-            include_str!("sale.sql")
-        })
-        .bind(id)
-        .bind(tenant)
-        .bind(target.company)
-        .bind(target.environment.name())
-        .bind(op.policy().2)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(missing)?;
-        let original = if receiver {
-            receiver::decode(&doc["order"], "invoiceXmlBase64")?
-        } else {
-            String::new()
-        };
-        sqlx::query("SELECT set_config('billing.point',$1,true)")
-            .bind(text(&doc, "issuancePointId")?)
-            .execute(&mut *tx)
-            .await?;
-        let grant = access::ready(
-            &mut tx,
-            allowed,
-            target,
-            kind.operation(&original),
-            &EnvironmentSecrets,
-            &mut event,
-        )
-        .await?;
-        if receiver {
-            receiver_message::append(
-                &mut xml,
-                &mut tx,
-                &doc,
-                &original,
-                target.company,
-                tenant,
-                kind,
-            )
-            .await?;
-        } else {
-            sales::append(&mut xml, &doc, kind)?;
-        }
-        xml.close(kind.root());
+        let (grant, rendered) = render(&mut tx, allowed, target, kind, id, &mut event).await?;
+        bytes = rendered.bytes;
         Ok(grant)
     }
     .await;
     event.record(&mut tx, target, op, &grant).await?;
     tx.commit().await?;
     grant?;
-    validation::validate(kind, &xml.0).await?;
-    Ok(ValidatedXml { kind, bytes: xml.0 })
+    validation::validate(kind, &bytes).await?;
+    Ok(ValidatedXml { kind, bytes })
+}
+
+pub(super) struct Supplier {
+    pub xml: String,
+    pub number: String,
+    pub fiscal_type: String,
+}
+
+pub(super) struct Rendered {
+    pub bytes: String,
+    pub supplier: Option<Supplier>,
+}
+
+pub(super) async fn render(
+    tx: &mut PgConnection,
+    allowed: Allowed,
+    target: Target,
+    kind: Kind,
+    id: Uuid,
+    event: &mut Event,
+) -> Result<(Allowed, Rendered)> {
+    let mut xml = Xml::new(kind);
+    let op = kind.operation("");
+    if !matches!(target.environment, Environment::Sandbox)
+        || (matches!(kind, Kind::CreditNote | Kind::DebitNote) && !cfg!(feature = "lab"))
+    {
+        return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
+    }
+    let tenant = allowed.tenant;
+    let receiver = matches!(op, Operation::Respond { .. });
+    let doc: Value = sqlx::query_scalar(if receiver {
+        include_str!("message.sql")
+    } else {
+        include_str!("sale.sql")
+    })
+    .bind(id)
+    .bind(tenant)
+    .bind(target.company)
+    .bind(target.environment.name())
+    .bind(op.policy().2)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(missing)?;
+    let original = if receiver {
+        receiver::decode(&doc["order"], "invoiceXmlBase64")?
+    } else {
+        String::new()
+    };
+    sqlx::query("SELECT set_config('billing.point',$1,true)")
+        .bind(text(&doc, "issuancePointId")?)
+        .execute(&mut *tx)
+        .await?;
+    let grant = access::ready(
+        tx,
+        allowed,
+        target,
+        kind.operation(&original),
+        &EnvironmentSecrets,
+        event,
+    )
+    .await?;
+    let supplier = if receiver {
+        let (number, fiscal_type) =
+            receiver_message::append(&mut xml, tx, &doc, &original, target.company, tenant, kind)
+                .await?;
+        Some(Supplier {
+            xml: original,
+            number,
+            fiscal_type,
+        })
+    } else {
+        sales::append(&mut xml, &doc, kind)?;
+        None
+    };
+    xml.close(kind.root());
+    Ok((
+        grant,
+        Rendered {
+            bytes: xml.0,
+            supplier,
+        },
+    ))
 }

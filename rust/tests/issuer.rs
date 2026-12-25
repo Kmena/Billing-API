@@ -35,6 +35,8 @@ async fn verify_event(
         ReadReceiverMessage => ("receiver-message.read", "receiver-messages:read"),
         ReadInvoiceSubmission => ("invoice.submission.read", "invoices:write"),
         ReadInvoiceArtifact => ("invoice.artifact.read", "invoices:read"),
+        ReadCreditArtifact => ("credit-note.artifact.read", "credit-notes:read"),
+        ReadDebitArtifact => ("debit-note.artifact.read", "debit-notes:read"),
         ReadInvoiceIdentity => ("invoice.identity.read", "invoices:read"),
     };
     let (status, result, info) = match outcome {
