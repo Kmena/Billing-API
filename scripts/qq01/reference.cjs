@@ -15,7 +15,7 @@ for (const [file, hash] of Object.entries(manifest.sha256)) {
   assert.equal(require('node:crypto').createHash('sha256').update(bytes).digest('hex'), hash, file);
 }
 
-async function boot(notes, database) {
+async function boot(notes, database, { durableQueue = false } = {}) {
   const keep =
     /^(PATH|TEMP|TMP|SYSTEMROOT|WINDIR|USERPROFILE|COMSPEC|PATHEXT|HOMEDRIVE|HOMEPATH)$/i;
   for (const key of Object.keys(process.env)) if (!keep.test(key)) delete process.env[key];
@@ -54,6 +54,16 @@ async function boot(notes, database) {
   const { GlobalExceptionFilter } = fromRoot('./src/api/filters/global-exception.filter');
   const { ValidationPipe } = fromRoot('@nestjs/common');
   const builder = Test.createTestingModule({ imports: [AppModule] });
+  if (durableQueue) {
+    // QQ09 needs the real adapter in the guarded test database, without
+    // enabling external STAG invoicing or the Node consumer.
+    assert(database && !notes && process.env.NODE_ENV === 'test');
+    const { JOB_QUEUE } = fromRoot('./src/infrastructure/queue/ports/job-queue.port');
+    const { PgBossJobQueue } = fromRoot(
+      './src/infrastructure/queue/adapters/pgboss-job-queue.adapter',
+    );
+    builder.overrideProvider(JOB_QUEUE).useClass(PgBossJobQueue);
+  }
   if (!database) builder.overrideProvider(PrismaService).useValue({});
   const module = await builder.compile();
   const app = module.createNestApplication({ logger: false });

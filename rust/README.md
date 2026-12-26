@@ -276,3 +276,65 @@ El [control de fecha](src/emission/reference_age.rs) usa el reloj del servicio. 
 Billing compara en la moneda original y con cinco decimales los importes con impuestos. Por factura deben cumplirse `NC aceptadas + NC comprometidas + nueva NC ≤ FE + ND aceptadas`. El [cálculo](src/emission/credit_limit.rs) incluye las notas históricas de la misma empresa y ambiente. Cuenta una sola vez cada documento, aunque existan varias credenciales, consultas o descargas. Las ND pendientes, inciertas o rechazadas no dan margen. El importe comercial y las cantidades siguen a cargo de la aplicación.
 
 El alta confirmada reserva el importe de la NC, incluso antes de firmar. La reserva se mantiene durante el envío, ante incertidumbre y en revisión manual. Una aceptación la confirma sin duplicarla. Solo se libera con rechazo acreditado o descarte definitivo auditado sin envío. El exceso devuelve 409 `CREDIT_NOTE_FISCAL_LIMIT_EXCEEDED`. Una contradicción fiscal devuelve 409 `CREDIT_NOTE_HISTORY_INCONSISTENT`. La autorización y la recuperación idempotente preceden al cálculo para una orden nueva. Se vuelve a comprobar antes de firmar y transmitir. El exceso no impide conciliar lo ya enviado. El [ensayo de acumulación](tests/delivery/adjustments/accumulated.rs) se ejecuta al final de `adjustments`, separado de los conteos de las siete operaciones iniciales.
+
+## 09 · Relevo local reversible
+
+En la rama `qubix/billing`, desde `billing-rust/billing`, con el entorno, las imágenes y los volúmenes de 02 y 06, Qx-Suite saludable y las variables locales de QQ, ejecutar los comandos en serie. La prueba utiliza el target de Cargo compartido.
+
+```powershell
+node --env-file=.env.qubix.local rust/lab/issuer.cjs transition
+```
+
+[Controlador del ensayo](lab/transition.cjs) · [barrera de escritura](lab/transition.sql) · [verificación HTTP y SQLx](tests/delivery/transition.rs) · [inventario de contratos](../scripts/qq01/contracts.csv).
+
+La prueba abarca la partición desechable completa. Crea una base y un rol privados, instala las 34 migraciones de referencia y las de SQLx y monta un volumen anónimo de objetos. Cada arranque Nest verifica el manifiesto de ce9a74c y copia desde el volumen de solo lectura a su almacén temporal marcado, conservando las claves y bytes. El módulo de prueba utiliza el adaptador pg-boss original en lugar de la cola efímera de test. Mantiene deshabilitados el consumidor Node, el correo, Hacienda real y las capacidades fiscales de STAG. El servicio de simulación y Nginx comparten el espacio de red de prueba, sin publicar puertos.
+
+### Salud del consumidor durante la escritura
+
+El comando `transition` anterior incluye VB. A través de Nginx, `GET /health/live` comprueba la API y `GET /health/ready` indica la base en `details.database.status` incluso cuando el HTTP es 200. El piloto de solo lectura conserva su contrato. Para observar al consumidor de escritura, abrir una conexión nueva a **la misma base** y escuchar `billing_sandbox_` seguido del UUID de la empresa en minúsculas sin guiones. Ejemplo en psql para la empresa B del ensayo, con autocommit y sin agrupar las sentencias en una transacción.
+
+```sql
+LISTEN billing_sandbox_bbbbbbbb00004000a000000000000001;
+SELECT pg_sleep(3);
+```
+
+[El bucle de consumo](src/emission/delivery/worker.rs) envía una notificación al terminar una vuelta correcta, incluso si no hay filas, con frecuencia máxima de una por segundo. Solo comunica un UUID técnico nuevo en cada arranque, independiente de credenciales y reservas. El envío tiene 500 ms de presupuesto y ocurre fuera de las transacciones fiscales. Un error o una espera en el bucle no emiten señal. El observador no crea trabajo. En esta base privada la notificación es telemetría, sin valor de autenticación ni de autorización.
+
+Esperar una notificación nueva durante 3 s tras confirmar `LISTEN`, con límite total de 4 s por observación incluida la conexión local. Abrir una sesión nueva en cada control para descartar mensajes anteriores. En reposo, si la base sigue disponible y el plazo vence, marcar el consumo sin confirmar. Tras un reinicio exigir otra identidad. Si se supervisa continuamente, repetir sin pausas y descartar cada resultado al terminar la ventana siguiente. Un error de conexión invalida la medición. Con varias réplicas una señal acredita únicamente a su emisor. Durante una operación larga comprobar también fases, reservas e intentos antes de diagnosticar una parada. Nunca retransmitir a partir de la sonda.
+
+[VB](tests/delivery/transition/health.rs) observa a B sin filas de cola, antes del arranque, en reposo, después de SIGKILL, con el nuevo proceso bloqueado en PostgreSQL y tras liberarlo. Contrasta el canal de A y la identidad del emisor. Mantiene la API activa y comprueba el estado HTTP completo, huellas, archivos y contadores del simulador durante la prueba.
+
+### Procedimiento y criterios de detención
+
+1. Comprobar la configuración contra `nginx -t` y `-T`. El indicador local `/qx-state` acredita la configuración recargada después de drenar las conexiones anteriores. El proxy no admite seleccionar el escritor desde la petición. Al pausar devuelve 503 a una nueva escritura. En caso de respuesta dudosa recuperar la misma identidad, sin inventar una orden.
+2. Detener admisión, productores y consumo anterior. La fila `qx_owner` se bloquea contra los escritores de las tablas fiscales durante el relevo. Comprobar reservas e intentos sin concluir, trabajos sin dueño y diferencias de series con `fiscal_sequence_review`. Un intento no concluido detiene este procedimiento. Conservar el registro para conciliación por identidad según 07. Un `REQUESTED` histórico sin trabajo se registra en custodia manual en `qx_hold`. Carece de permiso para retransmitir.
+3. Con ambos servicios retirados, reservar la tarea de pg-boss, comprobar su vínculo y presupuesto y aplicar [adopt.sql](lab/adopt.sql) y `complete` por el adaptador público en la misma transacción. Confirmar el saldo, el historial, el hash y el tamaño de los objetos antes de activar Rust. Un trabajo extra, faltante o inconsistente bloquea la reapertura. Las rutas de escritura se activan en Nginx solo para la autoridad elegida.
+4. Mantener una empresa autorizada por proceso. Tras completar las operaciones compartidas, pausar y detener Rust para la reversión. Mantener las reservas económicas y trabajos de MR, NC parcial y ND, incluidas las fechas y los contadores. No admitir altas exclusivas ni callbacks mientras están suspendidos. Nest recupera las ventas y los XML compatibles desde el estado actual. Para consultar o reanudar las operaciones exclusivas, el operador debe devolver la partición a Rust con la misma barrera de admisión, comprobar la identidad y reanudar los cursores persistidos. Nunca recuperar una instantánea antigua sobre la venta nueva.
+
+### Continuidad y límites del ensayo
+
+| Consumidor o función | Tratamiento |
+|---|---|
+| Integración v1 de 3082 e Inventori | Mantener el contrato y recuperar por la clave de la misma orden. En la ventana Nest de este ensayo solo se reabren FE, consulta por ID, listado y descarga, seguimiento y solicitud de envío FE. La preparación, conciliación y las rutas distintas se bloquean. Las nuevas FE quedan registradas sin envío hasta una orden posterior. |
+| Ajustes y Mensaje Receptor | Responsable Rust. En pausa, responder 503 y conservar la orden. Las consultas de sus entregas y evidencias vuelven por su ruta al reabrir Rust. Verificar que un rechazo del comprador no genera una nota ni una FE. |
+| Usuarios, JWT, administración, alta, catálogos, tiquetes, PDF y correo | Conservar código, autorizaciones, datos y almacenes v1. Fuera del proxy fiscal de prueba. Para consumidores históricos mantener la referencia en un acceso separado, con permisos de consulta y sin asignación ni consumo sobre la partición transferida. No retirar ese acceso sin inventario, validación del solicitante y alternativa probada. |
+| Laboratorio v1 y módulos v2 | Siguen aislados y sin promoción. El ensayo no presupone consumidores nuevos ni migra sus decisiones comerciales. |
+
+Suspender ante doble envío, pérdida de archivos, discrepancia en serie o histórico, regresión de autorización, titularidad dudosa o superación de los umbrales del piloto. La [comparación de lecturas](lab/measure.cjs) conserva la carga y los límites fijados en 01. Los tiempos de esta prueba incluyen esperas físicas del laboratorio y no son un SLA. No equiparar el proveedor local con una aceptación oficial.
+
+El control de la instalación desechable combina procesos excluyentes, Nginx, una barrera SQL y etiquetas de conexión definidas en el lanzador. `application_name` no autentica un rol. No exportar esos disparadores como seguridad de un servidor compartido. Para un despliegue se necesitarían roles exclusivos, permisos y operadores propios y validación externa independiente. El proceso Rust carece de Prisma. La preparación de la referencia, el control del laboratorio y el traspaso por la biblioteca pública de pg-boss requieren Node. Permanecen Python, el validador de esquemas y los verificadores de firma de la imagen 06.
+
+### Reanudación del lote de cinco operaciones
+
+El [observador de transición](tests/delivery/transition/batch.rs) sigue los mismos tres MR y dos notas de A que se congelaron antes de volver a Nest. Coteja sus identidades, políticas, reservas, intentos y POST del simulador. Con una sola plaza, las tres firmas de MR y las cuatro fases de red de cada orden comparten el mismo trabajador. El límite de 250 sondeos de la primera operación no abarcaba las 23 fases del lote.
+
+Se usan dos límites de observación. Una reserva completa de 30 s sin avanzar en reservas o intentos terminados produce `BATCH_STALLED` si hay trabajo exigible. Las fechas futuras se respetan. El lote entero tiene un límite monotónico de 150 s desde la reapertura, equivalente a cinco ventanas de reserva. Ningún avance reinicia ese límite. Un cambio de identidad, una reserva vencida, una duplicación o un terminal incompatible generan un error con el diagnóstico de los cinco trabajos. Después se mantienen los controles de aceptación por identidad, XML, referencia y secuencias.
+
+Para reproducir el borde temporal, ejecutar en serie desde `billing` los siguientes comandos sobre bases desechables distintas.
+
+```powershell
+node --env-file=.env.qubix.local rust/lab/issuer.cjs transition slow-resume
+node --env-file=.env.qubix.local rust/lab/issuer.cjs transition
+```
+
+Solo el primer comando verifica en pausa que, sin consumidor, el observador devuelve `BATCH_STALLED` y las tablas fiscales y los contadores permanecen intactos. Al reanudar, introduce dos segundos de latencia local por confirmación de intento mediante un disparador limitado a la base temporal. La demora mínima de las 23 confirmaciones es de 46 s. Compara los 250 sondeos originales y la observación de conjunto sobre la misma ejecución. La prueba ordinaria carece de ese disparador y de la pausa de control. Ninguna variante cambia las políticas de entrega, los tiempos HTTP o el presupuesto del lanzador.

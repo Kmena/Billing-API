@@ -5,6 +5,7 @@ mod concurrency;
 mod permissions;
 mod recovery;
 mod resume;
+mod transition;
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use billing_read::{
@@ -35,7 +36,8 @@ async fn control(db: &PgPool, action: Value) {
         .execute(db)
         .await
         .unwrap();
-    let msg = tokio::time::timeout(Duration::from_secs(45), listener.recv())
+    let timeout = if action["action"] == "nest" { 120 } else { 45 };
+    let msg = tokio::time::timeout(Duration::from_secs(timeout), listener.recv())
         .await
         .unwrap()
         .unwrap();
@@ -177,12 +179,13 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
             let phase:&str=row.get("phase");
             let n:i32=row.get("phase_attempt");
             let scenario:&str=match row.get("scenario"){
+                "mr"|"ve-mr" if env::var("QX_TRANSITION").is_ok()=>"transition-mr",
                 "va-uncertain-hold"|"vf-reserve"=>"va-uncertain",
                 scenario=>scenario,
             };
             let key:&str=row.get("clave");
             let seq:&str=row.get("sequence");
-            let mr=matches!(scenario,"mr"|"ve-mr");
+            let mr=matches!(scenario,"mr"|"ve-mr"|"transition-mr");
             assert_eq!(headers["x-correlation-id"],row.get::<Uuid,_>("correlation_id").to_string());
             let count=sqlx::query("INSERT INTO qx_calls(job,lease,phase,scenario) VALUES($1,$2,$3,$4)").bind(id).bind(lease).bind(phase).bind(scenario).execute(&db).await.unwrap();
             assert_eq!(count.rows_affected(),1);
@@ -225,7 +228,8 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
                         assert_eq!(format!("{:x}",Sha256::digest(&xml)), row.get::<&str,_>("signed_digest"));
                     }
                     assert!(payload["fecha"].as_str().is_some_and(|s|s.ends_with('Z')));
-                    let (seller,buyer)=if mr {("3101000002","3101000001")}else{("3101000001","3101000002")};
+                    let reverse=env::var("QX_TRANSITION").is_ok() && row.get::<Uuid,_>("company_id").to_string()==B;
+                    let (seller,buyer)=if mr != reverse {("3101000002","3101000001")}else{("3101000001","3101000002")};
                     assert!(payload["emisor"]["tipoIdentificacion"]=="02"&&payload["emisor"]["numeroIdentificacion"]==seller);
                     assert!(payload["receptor"]["tipoIdentificacion"]=="02"&&payload["receptor"]["numeroIdentificacion"]==buyer);
                     if mr{assert!(payload["consecutivoReceptor"]==seq)}
@@ -261,7 +265,10 @@ async fn simulator(db: PgPool, calls: Arc<AtomicUsize>) {
                     let reject=scenario=="legacy" && n>1 || matches!(scenario,"nd-reject"|"va-debit-reject"|"va-uncertain");
                     let xml=format!(r#"<MensajeHacienda xmlns="https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/mensajeHacienda"><Clave>{key}</Clave><Mensaje>{}</Mensaje>{}</MensajeHacienda>"#,if reject{3}else{1},if mr{format!("<NumeroConsecutivoReceptor>{seq}</NumeroConsecutivoReceptor>")}else{String::new()});
                     let mut response=json!({"clave":key,"ind-estado":if reject{"rechazado"}else{"aceptado"},"respuesta-xml":STANDARD.encode(xml)});
-                    if mr && n!=1 {response["companyId"]=json!(A);response["consecutivoReceptor"]=json!(seq)}
+                    if scenario=="transition-mr" {
+                        response["companyId"]=json!(row.get::<Uuid,_>("company_id").to_string());
+                        response["consecutivoReceptor"]=json!(seq);
+                    } else if mr && n!=1 {response["companyId"]=json!(A);response["consecutivoReceptor"]=json!(seq)}
                     Json(response).into_response()
                 }
                 _=>panic!("unexpected phase")
@@ -297,6 +304,10 @@ pub async fn check(db: &PgPool, app: &App, wrong: &App, sale: &Value) {
     let calls = Arc::new(AtomicUsize::new(0));
     tokio::spawn(relay(lose.clone(), traffic.clone()));
     tokio::spawn(simulator(db.clone(), calls.clone()));
+    if env::var("QX_TRANSITION").as_deref() == Ok("true") {
+        transition::run(db, app, wrong, sale, &calls).await;
+        return;
+    }
     let mut api = child(true, true);
     control(db, json!({"action":"start"})).await;
     control(db, json!({"action":"reload"})).await;

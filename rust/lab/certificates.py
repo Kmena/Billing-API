@@ -92,10 +92,17 @@ def supplier_orders():
     # the Rust process. The supplier credentials remain in this launcher.
     seller = generate("3101000002")
     pins = set()
-    for n in (1, 2, 3, 11, 12, 13, 14):
+    transition = os.environ.get("QX_TRANSITION") == "true"
+    reverse = generate("3101000001") if transition else None
+    for n in (1, 2, 3, 11, 12, 13, 14, *((4, 5, 6) if transition else ())):
         number = "3101000003" if n == 13 else "3101000002"
         material = generate(number) if n in (13, 14) else seller
         unsigned = invoice(n)
+        if 4 <= n <= 6:
+            number = "3101000001"
+            material = reverse
+            unsigned = unsigned.replace("3101000001", "3101000000").replace(
+                "3101000002", "3101000001").replace("3101000000", "3101000002")
         request = dict(material, number=number, type="02", xml=unsigned)
         result = json.loads(subprocess.check_output(
             ["/usr/bin/python3", "-I", "/opt/billing/xades.py"],
@@ -116,7 +123,7 @@ def supplier_orders():
             signed = signed.replace("Producto verde", "Producto negro")
             assert signed != result["signed"]
         os.environ[f"QX_INVOICE_{n}"] = base64.b64encode(signed.encode()).decode()
-    assert len(pins) == 2
+    assert len(pins) == (3 if transition else 2)
     os.environ["BILLING_SUPPLIER_CERT_SHA256"] = ",".join(sorted(pins))
     print("VA supplier fixtures ready, signed FE XSD OK", flush=True)
 
@@ -125,7 +132,8 @@ if __name__ == "__main__":
     verifier()
     supplier_orders()
     if len(sys.argv) > 1:
-        store = tempfile.mkdtemp(prefix="billing-evidence-")
+        transition = os.environ.get("QX_TRANSITION") == "true"
+        store = "/qx-store" if transition else tempfile.mkdtemp(prefix="billing-evidence-")
         shutil.copyfile("tests/sample.xml", os.path.join(store, "sample.xml"))
         os.environ["LOCAL_STORAGE_PATH"] = store
         if os.environ.get("QX_DELIVERY") == "true":
@@ -140,4 +148,8 @@ if __name__ == "__main__":
             os.environ["QX_" + label] = fp
             os.environ[base + "cert-" + fp] = json.dumps({"pkcs12Base64": material["p12"]})
             os.environ[base + "pin-" + fp] = material["pin"]
+            if transition and label == "OTHER":
+                base = base.replace("aaaaaaaa", "bbbbbbbb")
+                os.environ[base + "cert-" + fp] = json.dumps({"pkcs12Base64": material["p12"]})
+                os.environ[base + "pin-" + fp] = material["pin"]
         os.execvp(sys.argv[1], sys.argv[1:])

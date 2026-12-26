@@ -11,8 +11,11 @@ disposable(async (lab) => {
   assert.match(url.pathname, /^\/billing_p0_qx[a-f0-9]{12}_test$/);
   url.host = 'Qx-Suite:5432';
   const values = { QX_TEST_DB: url.href, QX_TEST_TOKEN: lab.BILLING_TEST_RUN_TOKEN };
-  const adjustments = process.argv[2] === 'adjustments';
-  const queue = adjustments || process.argv[2] === 'delivery' ? require('./delivery.cjs') : null;
+  const transition = process.argv[2] === 'transition';
+  const adjustments = transition || process.argv[2] === 'adjustments';
+  const queue = transition ? require('./transition.cjs') :
+    adjustments || process.argv[2] === 'delivery' ? require('./delivery.cjs') : null;
+  if (transition) values.QX_TRANSITION = 'true';
   const emission = queue || process.argv[2] === 'emission' ? require('./emission.cjs') : null;
   if (emission) Object.assign(values, await emission.seed(lab), {
     NODE_ENV: 'test',
@@ -51,6 +54,7 @@ disposable(async (lab) => {
           'run',
           '--rm',
           ...(queue ? ['--name',queue.container] : []),
+          ...(transition ? ['-v','/qx-store'] : []),
           '--network',
           'qubix-billing_default',
           '-v',
@@ -81,7 +85,7 @@ disposable(async (lab) => {
           resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr }),
       ),
     );
-  const result = queue ? await queue.exercise(lab,run) : emission ? await emission.withSeries(lab, run) : await run();
+  const result = queue ? await queue.exercise(lab,run,values) : emission ? await emission.withSeries(lab, run) : await run();
   const log = (result.stdout || '') + (result.stderr || '');
   assert(
     !/bk_(test|live)_|postgresql:|argon2id|private-marker-|fiscal-certs\/|hacienda-conn\//i.test(

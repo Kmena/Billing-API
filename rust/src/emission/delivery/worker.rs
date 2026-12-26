@@ -3,7 +3,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sqlx::{Postgres, Transaction, postgres::PgRow};
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, timeout};
 
 pub async fn run(pool: PgPool) -> Result<()> {
     let provider = Provider::new()?;
@@ -13,14 +13,34 @@ pub async fn run(pool: PgPool) -> Result<()> {
     if !permitted(company) {
         return Err(blocked());
     }
+    // Never expose the lease owner. The observer connects to this database
+    // and listens for a fresh signal from this SANDBOX partition.
+    let channel = format!("billing_sandbox_{}", company.simple());
+    let instance = Uuid::new_v4().to_string();
+    let mut next_signal = Instant::now();
     loop {
-        match tick(&pool, &provider, owner, company).await {
-            Ok(true) => continue,
-            Ok(false) => sleep(Duration::from_millis(100)).await,
+        let busy = match tick(&pool, &provider, owner, company).await {
+            Ok(busy) => busy,
             Err(e) => {
                 eprintln!("worker: {}", e.code);
                 sleep(Duration::from_millis(500)).await;
+                continue;
             }
+        };
+        // Only a completed poll (including an empty one) can signal.
+        // This runs outside fiscal transactions and cannot retry a job.
+        if Instant::now() >= next_signal {
+            let pulse = sqlx::query("SELECT pg_notify($1,$2)")
+                .bind(&channel)
+                .bind(&instance)
+                .execute(&pool);
+            if !matches!(timeout(Duration::from_millis(500), pulse).await, Ok(Ok(_))) {
+                eprintln!("worker: health signal unavailable");
+            }
+            next_signal = Instant::now() + Duration::from_secs(1);
+        }
+        if !busy {
+            sleep(Duration::from_millis(100)).await;
         }
     }
 }

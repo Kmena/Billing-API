@@ -5,7 +5,7 @@ pub(super) mod debit_lines;
 pub(super) mod reference;
 use sha2::{Digest, Sha256};
 
-async fn submit(db: &PgPool, app: &App, route: &str, doc: &Value, terminal: &str) {
+pub(super) async fn submit(db: &PgPool, app: &App, route: &str, doc: &Value, terminal: &str) {
     let id = doc["id"].as_str().unwrap();
     let path = format!("{route}/{id}");
     let prepared = expect(
@@ -63,7 +63,7 @@ async fn submit(db: &PgPool, app: &App, route: &str, doc: &Value, terminal: &str
     artifacts(app, &path, doc, &prepared, &status, terminal).await;
 }
 
-async fn artifacts(
+pub(super) async fn artifacts(
     app: &App,
     path: &str,
     doc: &Value,
