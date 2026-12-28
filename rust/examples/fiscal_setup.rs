@@ -7,6 +7,8 @@ use sha2::{Digest,Sha256};
 use sqlx::{PgPool,postgres::{PgConnectOptions,PgPoolOptions}};
 use std::{env,io::Read};
 use uuid::Uuid;
+#[path="fiscal_setup/vt05.rs"]
+mod vt05;
 include!(concat!(env!("OUT_DIR"),"/fiscal_issuer.rs"));
 
 fn required(ok:bool, why:&str) -> R<()> { if ok { Ok(()) } else { Err(why.into()) } }
@@ -104,9 +106,12 @@ async fn history(db:&mut sqlx::PgConnection, company:Uuid, current:&str, next:Op
     if let Some(new)=next {
         required(new!="initial" && !rows.iter().any(|(_,v,_)|v==new),"REUSED_REVISION")?;
     }
+    let origin=vt05::initial(db,company).await?;
+    let first=origin.as_deref().unwrap_or("initial");
+    required(!enroll || first==current,"CUSTODY_HISTORY")?;
     let argon=Argon2::default();
     for (i,(ordinal,revision,encoded)) in rows.iter().enumerate() {
-        required(*ordinal==i as i64+1 && (i==0)==(revision=="initial"),"CUSTODY_HISTORY")?;
+        required(*ordinal==i as i64+1 && (i==0)==(revision==first) && (i==0 || revision!="initial"),"CUSTODY_HISTORY")?;
         let phc=argon2::PasswordHash::new(encoded).map_err(|_|"CUSTODY_HISTORY")?;
         required(phc.algorithm.as_str()=="argon2id","CUSTODY_HISTORY")?;
         let same=match argon.verify_password(password.as_bytes(),&phc) {
@@ -173,7 +178,9 @@ async fn enroll(pool:&PgPool, target:Target, input:&Value) -> R<()> {
 }
 
 async fn ready(db:&mut sqlx::PgConnection,company:Uuid,tenant:Uuid)->R<()> {
+    let adopted=vt05::initial(db,company).await?.is_some();
     for ty in ["INVOICE","TICKET","CREDIT_NOTE","DEBIT_NOTE","RECEIVER_ACCEPT","RECEIVER_PARTIAL","RECEIVER_REJECT"] {
+        if adopted && ty.starts_with("RECEIVER_") {continue}
         let table=if ty.starts_with("RECEIVER_"){"receiver_sequences"}else{"fiscal_sequences"};
         let sql=include_str!("../src/access/readiness.sql").replace("{sequence_table}",table);
         let blockers:Vec<String>=sqlx::query_scalar(&sql).bind(company).bind(tenant).bind("SANDBOX").bind(ty)
@@ -206,7 +213,7 @@ async fn maintain(pool:&PgPool, target:Target, mode:&str, input:&Value) -> R<()>
     required(current==reference(company,field(input,"revision")?)?,"STALE_CREDENTIAL")?;
     required(field(input,"fingerprint")?==active,"STALE_CERTIFICATE")?;
     // Verify metadata of the retired pair, resolve only the resulting pair.
-    let next=if matches!(mode,"--rotate-credential"|"--rotate-both") {Some(field(input,"nextRevision")?)}else{None};
+    let next=if matches!(mode,"--rotate-credential"|"--rotate-both"|"--adopt-vt05") {Some(field(input,"nextRevision")?)}else{None};
     let changed=reference(company,next.unwrap_or(field(input,"revision")?))?;
     if let Some(version)=next {
         // Reject a retired reference by metadata before attempting any lookup.
@@ -216,7 +223,7 @@ async fn maintain(pool:&PgPool, target:Target, mode:&str, input:&Value) -> R<()>
             .bind(company).bind(tenant).bind(version).fetch_one(&mut *tx).await.map_err(db_error)?;
         required(!seen,"REUSED_REVISION")?;
     }
-    let fp=if matches!(mode,"--rotate-certificate"|"--rotate-both") {
+    let fp=if matches!(mode,"--rotate-certificate"|"--rotate-both"|"--adopt-vt05") {
         let fresh=field(input,"nextFingerprint")?;
         let seen:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM fiscal_signing_certificates WHERE tenant_id=$1
             AND company_id=$2 AND environment='SANDBOX' AND fingerprint_sha256=$3)")
@@ -224,8 +231,16 @@ async fn maintain(pool:&PgPool, target:Target, mode:&str, input:&Value) -> R<()>
         required(!seen,"REUSED_CERTIFICATE")?;
         fresh
     } else { &active };
+    let adopting=mode=="--adopt-vt05";
+    if adopting {
+        vt05::adopt(&mut tx,company,tenant,input,next.ok_or("VT05_INPUT")?).await?;
+    }
     let password=material(&changed,&identity)?;
-    history(&mut tx,company,field(input,"revision")?,next,&password,false).await?;
+    if adopting {
+        history(&mut tx,company,next.ok_or("VT05_INPUT")?,None,&password,true).await?;
+    } else {
+        history(&mut tx,company,field(input,"revision")?,next,&password,false).await?;
+    }
     if let Some(next)=next {
         let rows=sqlx::query("UPDATE hacienda_connections SET secret_reference=$1,updated_at=clock_timestamp(),
               last_successful_auth_at=NULL,last_validated_at=NULL,last_validation_error_code=NULL
@@ -235,9 +250,11 @@ async fn maintain(pool:&PgPool, target:Target, mode:&str, input:&Value) -> R<()>
             .bind(&changed).bind(company).bind(tenant).bind(&current).bind(next)
             .execute(&mut *tx).await.map_err(db_error)?;
         required(rows.rows_affected()==1,"REUSED_REVISION")?;
+        if !adopting {
         sqlx::query("INSERT INTO audit_logs(id,tenant_id,company_id,actor,action,resource,event_class)
             VALUES(gen_random_uuid(),$1,$2,'fiscal-setup','fiscal-credential.rotated',$3,'FISCAL_AUDIT')")
             .bind(tenant).bind(company).bind(next).execute(&mut *tx).await.map_err(db_error)?;
+        }
     }
     let cert=signing::activate_in(&mut tx,tenant,target,fp).await.map_err(denied)?;
     let base=format!("fiscal-certs/{company}/sandbox");
@@ -271,7 +288,8 @@ async fn execute(mode:&str, input:Value, company:Uuid) -> R<()> {
 
 fn run() -> R<()> {
     let args:Vec<_>=env::args().skip(1).collect();
-    required(args.len()==1 && matches!(args[0].as_str(),"--enroll"|"--check"|"--rotate-credential"|"--rotate-certificate"|"--rotate-both"),"MODE")?;
+    required(args.len()==1 && matches!(args[0].as_str(),"--enroll"|"--check"|"--rotate-credential"|"--rotate-certificate"|"--rotate-both"|"--adopt-vt05"),"MODE")?;
+    required(args[0]!="--adopt-vt05" || !cfg!(feature="lab"),"MODE")?;
     required(env::var("BILLING_SETUP_FROZEN").as_deref()==Ok("true") &&
         env::var("NODE_ENV").as_deref()==Ok(if cfg!(feature="lab"){"test"}else{"maintenance"}) &&
         ["BILLING_TRANSPORT","BILLING_PROCESS","BILLING_STAG_ORDER_IDEMPOTENCY","BILLING_STAG_AUTHORIZATION",
