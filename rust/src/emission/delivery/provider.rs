@@ -74,7 +74,7 @@ impl Provider {
     pub fn discard(&self, j: &Job, v: i64) {
         let _ = fs::remove_file(self.path(j, v));
     }
-    pub fn token(&self, j: &Job,secret:&str) -> Option<String> {
+    pub(super) fn cached(&self, j: &Job) -> Option<String> {
         if !matches!(j.doc.target.environment, Environment::Sandbox) {
             return None;
         }
@@ -83,8 +83,10 @@ impl Provider {
             let meta = fs::symlink_metadata(&path).ok()?;
             if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() > 65536 { return None; }
         }
-        fs::read_to_string(path)
-            .ok()
+        fs::read_to_string(path).ok()
+    }
+    pub fn token(&self, j: &Job,secret:&str) -> Option<String> {
+        self.cached(j)
             .and_then(|v| if secure() {
                 https::load(j,&v,secret)
             } else {

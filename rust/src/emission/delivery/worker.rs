@@ -5,6 +5,11 @@ use sqlx::{Postgres, Transaction, postgres::PgRow};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
+#[cfg(not(feature = "lab"))]
+mod preflight;
+#[cfg(not(feature = "lab"))]
+pub use preflight::preflight_read_only;
+
 pub async fn run(pool: PgPool) -> Result<()> {
     let provider = Provider::new()?;
     let owner = Uuid::new_v4();
@@ -187,6 +192,15 @@ impl Job {
         out.delay = self.backoff();
         out
     }
+    fn token_or_renew(&self, token: Option<String>) -> std::result::Result<String, Outcome> {
+        token.ok_or_else(|| {
+            if secure() && self.phase == "POST" {
+                self.unknown("ERROR_TOKEN_MISSING", 0)
+            } else {
+                self.renew("ERROR_TOKEN_MISSING").unsent()
+            }
+        })
+    }
     async fn execute(&self, pool: &PgPool, provider: &Provider) -> Result<Outcome> {
         let mut db = pool.acquire().await?;
         let key = auth::Key {
@@ -243,12 +257,11 @@ impl Job {
             body = serde_json::from_str(&raw)
                 .map_err(|_| blocked())?;
             String::new()
-        } else if let Some(token) = provider.token(self,&raw) {
-            token
-        } else if secure() && self.phase=="POST" {
-            return Ok(self.unknown("ERROR_TOKEN_MISSING",0));
         } else {
-            return Ok(self.renew("ERROR_TOKEN_MISSING").unsent());
+            match self.token_or_renew(provider.token(self, &raw)) {
+                Ok(token) => token,
+                Err(outcome) => return Ok(outcome),
+            }
         };
         if self.phase == "POST" {
             let (seller, buyer) = if self.mr() {

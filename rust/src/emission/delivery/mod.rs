@@ -11,6 +11,8 @@ mod https;
 mod worker;
 pub(super) use api::{callback, submission};
 pub use worker::run;
+#[cfg(not(feature = "lab"))]
+pub use worker::preflight_read_only;
 
 fn blocked() -> Denied {
     Denied::new(403, "FISCAL_ISSUANCE_BLOCKED")

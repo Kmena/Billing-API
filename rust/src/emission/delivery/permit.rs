@@ -83,6 +83,12 @@ fn read() -> Option<(Approval,String)> {
 }
 
 pub(super) fn order() -> Option<String> { read().map(|(a,_)|a.order) }
+#[cfg(not(feature = "lab"))]
+pub(super) fn preflight(tenant: Uuid, company: Uuid, actor: Uuid, order: &str,
+                        request: &str, total: &str) -> bool {
+    read().is_some_and(|(a, _)| a.query_only && a.origin == "BILLING"
+        && a.matches(tenant, company, actor, "INVOICE", "FE", order, request, total, now()))
+}
 pub(super) fn fingerprint() -> Option<String> { read().map(|(_,h)|h) }
 pub(super) fn matches_kind(kind:&str) -> bool {
     read().is_some_and(|(a,_)| a.kind == kind || (kind == "RECEIVER_MESSAGE" && a.kind.starts_with("RECEIVER_")))

@@ -13,6 +13,11 @@ pub(super) use receiver_journal::{pending as mr_pending, recover as recover_mr};
 pub(super) use receiver_lease::ReceiverLease;
 use super::*;
 use storage::File;
+
+#[cfg(not(feature = "lab"))]
+pub(super) fn preflight_xml(key: &str, digest: &str) -> Result<Vec<u8>> {
+    File::verified(key, digest, None)
+}
 use tokio::sync::Semaphore;
 use xml::Kind;
 
