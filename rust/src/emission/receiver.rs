@@ -77,14 +77,22 @@ pub async fn create(
     let Operation::Respond { invoice_xml, .. } = scope.op else {
         unreachable!()
     };
-    let key = uuid(idempotency(headers)?)?;
+    let command_key=idempotency(headers)?;
+    let key=if delivery::secure() {
+        if !delivery::order_allowed(scope.target,"RECEIVER_MESSAGE",command_key) {
+            return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"))
+        }
+        uuid(command_key.strip_prefix(if delivery::simulation(){"sim-mr-"}else{"rust-mr-"}).ok_or_else(missing)?)?
+    } else { uuid(command_key)? };
     let mut command = body.clone();
     command.sort_all_objects();
     let hash = payload::digest(&command);
-    if let Some((id,stored))=sqlx::query_as::<_,(Uuid,String)>("SELECT m.id,m.request_hash FROM receiver_message_keys k
-        JOIN receiver_messages m ON k.operation_id=m.id WHERE k.tenant_id=$1 AND k.company_id=$2 AND k.environment::text=$3 AND k.key=$4")
+    if let Some((id,stored,actor))=sqlx::query_as::<_,(Uuid,String,Uuid)>("SELECT m.id,m.request_hash,m.api_key_id FROM receiver_message_keys k
+        JOIN receiver_messages m ON k.operation_id=m.id AND (k.tenant_id,k.company_id,k.environment)=(m.tenant_id,m.company_id,m.environment) WHERE k.tenant_id=$1 AND k.company_id=$2 AND k.environment::text=$3 AND k.key=$4 FOR SHARE OF k,m")
         .bind(scope.tenant).bind(scope.company()).bind(scope.env()).bind(key).fetch_optional(&mut *db).await?{
+        if delivery::secure() && actor!=scope.actor {return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"))}
         if stored!=hash{return Err(conflict("IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"));}
+        delivery::permit::document(db,id,scope.actor,true).await?;
         return Ok((StatusCode::OK,status(db,scope,id).await?));
     }
     payload::only(
@@ -114,24 +122,35 @@ pub async fn create(
     }
     let row = sqlx::query(include_str!("receiver.sql"))
         .bind(invoice_xml)
-        .bind(acceptance)
+        .bind(&acceptance)
         .bind(scope.company())
         .bind(scope.tenant)
         .fetch_optional(&mut *db)
         .await?
         .ok_or_else(|| Denied::new(422, "INVALID_INVOICE_EVIDENCE"))?;
     let invoice: &str = row.try_get("invoice_key")?;
+    let variant = match decision { "ACCEPT"=>"05", "PARTIAL"=>"06", "REJECT"=>"07", _=>return Err(bad("INVALID_DECISION")) };
+    delivery::permit::create(scope,variant,command_key,&hash,row.try_get("total")?)?;
     check_amounts(
         body,
         payload::units(&json!(row.try_get::<&str, _>("tax")?))?,
         payload::units(&json!(row.try_get::<&str, _>("total")?))?,
     )?;
-    if let Some((id,stored))=sqlx::query_as::<_,(Uuid,String)>("SELECT id,request_hash FROM receiver_messages
+    if let Some((id,stored,actor))=sqlx::query_as::<_,(Uuid,String,Uuid)>("SELECT id,request_hash,api_key_id FROM receiver_messages
         WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND invoice_key=$4 FOR UPDATE")
         .bind(scope.tenant).bind(scope.company()).bind(scope.env()).bind(invoice).fetch_optional(&mut *db).await?{
+        if delivery::secure() && actor!=scope.actor {return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"))}
         if stored!=hash{return Err(conflict("RECEIVER_DECISION_CONFLICT"));}
-        remember(db,scope,key,id).await?;
+        // Never create an alias for a different approved native command.
+        delivery::permit::document(db,id,scope.actor,true).await?;
+        if cfg!(feature="lab") { remember(db,scope,key,id).await?; }
         return Ok((StatusCode::OK,status(db,scope,id).await?));
+    }
+    if delivery::secure() {
+        // Reject forged supplier/authority evidence before assigning a buyer number.
+        let supplier=xml::Supplier{xml:invoice_xml.to_owned(),number:row.try_get("seller")?,fiscal_type:row.try_get("seller_type")?};
+        signing::verify_supplier(&supplier).await?;
+        signing::authority(invoice_xml.as_bytes(),&acceptance,invoice,"1",&delivery::authority_pin()?,None).await?;
     }
     let number = scope.allocate(db, &Value::Null).await?;
     let id = Uuid::new_v4();
@@ -139,11 +158,25 @@ pub async fn create(
         invoice_key,receiver_sequence,decision,authorization_id,reason,order_body,total,tax,request_hash)
         VALUES($1,$2,$3,$4::text::"HaciendaEnvironment",$5,$6,$7,$8,$9,$10,$11,$12,$13::text::numeric,$14::text::numeric,$15)"#)
         .bind(id).bind(scope.tenant).bind(scope.company()).bind(scope.env()).bind(scope.actor).bind(number.point)
-        .bind(invoice).bind(number.consecutive).bind(decision).bind(auth).bind(body["reason"].as_str()).bind(body)
+        .bind(invoice).bind(&number.consecutive).bind(decision).bind(auth).bind(body["reason"].as_str()).bind(body)
         .bind(row.try_get::<&str,_>("total")?).bind(row.try_get::<&str,_>("tax")?).bind(hash).execute(&mut *db).await?;
     remember(db, scope, key, id).await?;
+    if !cfg!(feature="lab") {
+        delivery::permit::bind(db,scope,id,body,json!({
+            "body":body,"invoice":invoice,"number":number.consecutive,"point":number.point.to_string(),
+            "tax":row.try_get::<&str,_>("tax")?,"total":row.try_get::<&str,_>("total")?
+        })).await?;
+    }
     sqlx::query("INSERT INTO fiscal_jobs(id,receiver_message_id,phase,correlation_id,actor_id,policy) VALUES(gen_random_uuid(),$1,'PREPARE_MR',$2,$3,$4)")
         .bind(id).bind(scope.correlation).bind(scope.actor).bind(delivery::policy()?).execute(&mut *db).await?;
+    if delivery::secure() {
+        let job:Uuid=sqlx::query_scalar("INSERT INTO fiscal_tls_orders(job_id,receiver_message_id,receiver_sequence,tenant_id,company_id,
+            route,idempotency_key,clave) SELECT j.id,$1,$2,$3,$4,$7,$5,$6 FROM fiscal_jobs j
+            WHERE j.receiver_message_id=$1 RETURNING job_id")
+            .bind(id).bind(&number.consecutive).bind(scope.tenant).bind(scope.company()).bind(command_key).bind(invoice).bind(delivery::route().ok_or_else(missing)?)
+            .fetch_one(&mut *db).await?;
+        delivery::permit::job(db,job,id,scope.actor,true).await?;
+    }
     scope.audit(db, id).await?;
     Ok((StatusCode::ACCEPTED, status(db, scope, id).await?))
 }

@@ -2,6 +2,8 @@
 mod adjustment;
 mod credit_limit;
 pub mod delivery;
+#[cfg(feature = "lab")]
+mod dispose;
 mod document;
 mod http;
 mod payload;
@@ -112,6 +114,10 @@ impl Scope<'_> {
     }
 
     async fn allocate(&self, db: &mut PgConnection, selection: &Value) -> Result<Number> {
+        let ticket = matches!(self.op, Operation::Ticket);
+        if ticket && !selection.is_null() {
+            return Err(bad("SANDBOX_ISSUANCE_POINT_INVALID"));
+        }
         let requested = if selection.is_null() {
             None
         } else {
@@ -141,7 +147,8 @@ impl Scope<'_> {
             WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND active
             AND CASE WHEN $4::text IS NULL THEN is_default ELSE branch_code||terminal_code=$4 END ORDER BY id LIMIT 1")
             .bind(self.tenant).bind(self.company()).bind(self.env()).bind(requested).fetch_optional(&mut *db).await?
-            .ok_or_else(||Denied::new(422,"ISSUANCE_POINT_MISSING"))?;
+            .ok_or_else(|| if ticket { bad("FISCAL_ISSUANCE_POINT_REQUIRED") }
+                else { Denied::new(422,"ISSUANCE_POINT_MISSING") })?;
         sqlx::query("SELECT set_config('billing.point',$1,true)")
             .bind(point.to_string())
             .execute(&mut *db)
@@ -150,6 +157,9 @@ impl Scope<'_> {
         let sequence:Option<Uuid>=sqlx::query_scalar(&format!("SELECT id FROM {table} WHERE tenant_id=$1 AND company_id=$2
             AND environment::text=$3 AND branch_code=$4 AND terminal_code=$5 AND document_type::text=$6 FOR UPDATE"))
             .bind(self.tenant).bind(self.company()).bind(self.env()).bind(&branch).bind(&terminal).bind(self.kind()).fetch_optional(&mut *db).await?;
+        if ticket && sequence.is_none() {
+            return Err(bad("FISCAL_ISSUANCE_POINT_REQUIRED"));
+        }
         let mut event = Event::new();
         let check = access::ready(
             db,
@@ -166,6 +176,14 @@ impl Scope<'_> {
         .await;
         event.actor = Some(self.actor);
         event.tenant = Some(self.tenant);
+        let check = check.map_err(|error| {
+            if ticket && error.readiness.as_ref()
+                .and_then(|v| v["reasonCodes"].as_array())
+                .is_some_and(|codes| codes.iter().any(|c| c == "ISSUANCE_POINT_MISSING")) {
+                return bad("FISCAL_ISSUANCE_POINT_REQUIRED");
+            }
+            error
+        });
         event.record(db, self.target, self.op, &check).await?;
         check?;
         let updated = match self.op {
@@ -182,6 +200,7 @@ impl Scope<'_> {
             .ok_or_else(||conflict("FISCAL_SEQUENCE_DISCREPANCY"))?;
         let code = match self.kind() {
             "INVOICE" => "01",
+            "TICKET" => "04",
             "DEBIT_NOTE" => "02",
             "CREDIT_NOTE" => "03",
             "RECEIVER_ACCEPT" => "05",
@@ -227,6 +246,13 @@ async fn execute(
 ) -> Result<Reply> {
     let key = auth::authenticate(headers, pool).await;
     let mut tx = pool.begin().await?;
+    #[cfg(feature = "lab")]
+    if matches!(op, Operation::DisposeInvoice) {
+        // An admission may have committed while waiting for the invoice lock.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut event = Event::new();
     let grant = match key {
         Err(err) => Err(Denied::new(err.status().as_u16(), err.code)),
@@ -261,12 +287,21 @@ async fn execute(
         correlation,
     };
     let response = match op {
+        Operation::ReadTicket | Operation::ReadCreditArtifact | Operation::ReadDebitArtifact if delivery::secure() => {
+            let ty=if matches!(op,Operation::ReadTicket) {"TICKET"} else if matches!(op,Operation::ReadCreditArtifact) {"CREDIT_NOTE"} else {"DEBIT_NOTE"};
+            let id=uuid(text(body,"id")?)?;
+            let mut doc=document::fetch(&mut tx,&scope,id,ty).await?;
+            for key in ["tenantId","issuerSnapshot","receiverSnapshot","originConsumerId","originAssociationId"] {
+                doc.as_object_mut().unwrap().remove(key);
+            }
+            Ok((StatusCode::OK,doc))
+        }
         Operation::ReadReceiverMessage => {
             receiver::status(&mut tx, &scope, uuid(text(body, "operationId")?)?)
                 .await
                 .map(|v| (StatusCode::OK, v))
         }
-        Operation::ReadInvoiceIdentity => document::recover(&mut tx, &scope, body)
+        Operation::ReadInvoiceIdentity | Operation::ReadTicketIdentity => document::recover(&mut tx, &scope, body)
             .await
             .map(|v| (StatusCode::OK, v)),
         _ if !matches!(target.environment, Environment::Sandbox) => {
@@ -277,9 +312,11 @@ async fn execute(
         {
             Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))
         }
+        #[cfg(feature = "lab")]
+        Operation::DisposeInvoice => dispose::apply(&mut tx, &scope, headers, body).await,
         Operation::Respond { .. } => receiver::create(&mut tx, &scope, headers, body).await,
-        Operation::CreditNote | Operation::DebitNote if !cfg!(feature = "lab") => {
-            Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))
+        Operation::Ticket if delivery::secure() => {
+            document::create(&mut tx, &scope, headers, body).await
         }
         Operation::Invoice | Operation::CreditNote | Operation::DebitNote => {
             document::create(&mut tx, &scope, headers, body).await

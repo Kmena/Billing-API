@@ -62,7 +62,9 @@ pub(super) fn append(xml: &mut Xml, doc: &Value, kind: Kind) -> Result<()> {
     xml.field("NumeroConsecutivo", number);
     xml.field("FechaEmision", &local_date(text(doc, "issueDate")?)?);
     party(xml, "Emisor", issuer)?;
-    party(xml, "Receptor", receiver)?;
+    if kind != Kind::Ticket || !receiver.is_null() {
+        party(xml, "Receptor", receiver)?;
+    }
     let condition = text(doc, "saleCondition")?;
     xml.field("CondicionVenta", condition);
     if condition == "02" {
@@ -88,7 +90,7 @@ pub(super) fn append(xml: &mut Xml, doc: &Value, kind: Kind) -> Result<()> {
     }
     xml.close("DetalleServicio");
     summary(xml, doc, &sums)?;
-    if !invoice {
+    if matches!(kind, Kind::CreditNote | Kind::DebitNote) {
         reference(xml, &doc["referenceSnapshot"])?;
     }
     Ok(())
@@ -299,7 +301,12 @@ fn reference(xml: &mut Xml, p: &Value) -> Result<()> {
     xml.open("InformacionReferencia");
     xml.field("TipoDocIR", "01");
     xml.field("Numero", key);
-    xml.field("FechaEmisionIR", date);
+    let lexical = match p.get("sourceXmlDate") {
+        None => date,
+        Some(Value::String(s)) if *s == local_date(date)? => s,
+        _ => return Err(conflict("FISCAL_XML_REFERENCE_DATE_MISMATCH")),
+    };
+    xml.field("FechaEmisionIR", lexical);
     xml.field("Codigo", code);
     xml.optional("CodigoReferenciaOTRO", &p["codeOther"]);
     xml.field("Razon", reason);
@@ -311,6 +318,54 @@ fn reference(xml: &mut Xml, p: &Value) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ticket_does_not_fabricate_receiver_or_lose_its_identity() {
+        let mut order=json!({"currency":"CRC","saleCondition":"02","creditTermDays":30,
+            "lines":[{"lineNumber":1,"cabysCode":"9511000000100","unitMeasure":"Sp","description":"Cuota",
+            "quantity":"1","unitPrice":"113.00","taxCode":"01","taxRateCode":"10","taxRate":"0","taxAmount":"0.00"}]});
+        assert!(payload::totals(&order,true).is_err());
+        let sequence="00100006040000000001";
+        let mut doc=json!({"clave":format!("506271226000123456789{sequence}100000001"),
+            "issueDate":"2026-12-28T02:00:12.412Z","consecutive":sequence,
+            "issuerSnapshot":{"legalName":"Prueba","codigoActividad":"9609.0","email":"demo@example.test",
+            "identificationNumber":"123456789","identificationType":"FISICA","proveedorSistemas":"123456789",
+            "provincia":"1","canton":"01","distrito":"01","otrasSenas":"Prueba sintética"},
+            "currency":order["currency"],"saleCondition":"02","creditTermDays":30,
+            "lines":order["lines"],"totals":payload::ticket_totals(&order).unwrap()});
+        for known in [false,true] {
+            if known {
+                order["receiver"]=json!({"identificationNumber":"3101000002","identificationType":"JURIDICA",
+                    "name":"Receptor de prueba"});
+                doc["receiverSnapshot"]=order["receiver"].clone();
+            }
+            assert!(payload::ticket_totals(&order).is_ok());
+            let xml=sale(&doc,Kind::Ticket).unwrap();
+            assert!(xml.contains("<TiqueteElectronico ") && xml.contains(sequence));
+            assert_eq!(xml.contains("<Receptor>"),known);
+            assert!(!xml.contains("InformacionReferencia"));
+            assert!(sale(&doc,Kind::Invoice).is_err());
+        }
+        order["receiver"]=json!({});
+        assert!(payload::ticket_totals(&order).is_err());
+    }
+
+    #[test]
+    fn reference_uses_original_xml_time_without_rewriting_legacy_snapshots() {
+        let utc="2026-12-28T02:00:12.412Z";
+        let mut p=json!({"documentTypeCode":"01","clave":format!("{}01{}","0".repeat(29),"0".repeat(19)),
+            "issueDate":utc, "code":"01", "reason":"Anulación total"});
+        let mut legacy=Xml::new(Kind::CreditNote);
+        reference(&mut legacy,&p).unwrap();
+        assert!(legacy.0.contains(&format!("<FechaEmisionIR>{utc}</FechaEmisionIR>")));
+        p["sourceXmlDate"]=json!(local_date(utc).unwrap());
+        for kind in [Kind::CreditNote, Kind::DebitNote] {
+            let mut note=Xml::new(kind);
+            reference(&mut note,&p).unwrap();
+            assert!(note.0.contains("<FechaEmisionIR>2026-12-27T20:00:12-06:00</FechaEmisionIR>"));
+        }
+        p["sourceXmlDate"]=json!("2026-12-27T20:00:13-06:00");
+        assert!(reference(&mut Xml::new(Kind::CreditNote),&p).is_err());
+    }
     #[test]
     fn incomplete_stored_references_cannot_be_prepared() {
         let mut snapshot = json!({"documentTypeCode":"01","clave":format!("{}01{}","0".repeat(29),"0".repeat(19)),

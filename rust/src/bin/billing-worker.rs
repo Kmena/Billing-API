@@ -3,8 +3,8 @@ use std::env;
 
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
-    if !delivery::simulation() {
-        return Err("Isolated simulator required");
+    if !delivery::enabled() {
+        return Err("Explicit fiscal transport required");
     }
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)

@@ -39,10 +39,10 @@ async fn existing(
     hash: Option<&str>,
     write: bool,
 ) -> Result<Option<Value>> {
-    let Some((status, stored, id, valid)) =
-        sqlx::query_as::<_, (String, String, Option<Uuid>, bool)>(
+    let Some((status, stored, id, valid, actor)) =
+        sqlx::query_as::<_, (String, String, Option<Uuid>, bool, Option<Uuid>)>(
             "SELECT k.status::text,k.request_hash,k.fiscal_document_id,
-            coalesce(d.request_hash=k.request_hash AND d.idempotency_key=k.key,false)
+            coalesce(d.request_hash=k.request_hash AND d.idempotency_key=k.key,false),k.api_key_id
         FROM fiscal_idempotency_keys k LEFT JOIN fiscal_documents d ON d.id=k.fiscal_document_id
         WHERE k.tenant_id=$1 AND k.company_id=$2 AND k.operation=$3 AND k.key=$4 FOR SHARE OF k",
         )
@@ -55,6 +55,7 @@ async fn existing(
     else {
         return Ok(None);
     };
+    if write && delivery::secure() && actor!=Some(scope.actor) { return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED")); }
     if hash.is_some_and(|h| !h.eq_ignore_ascii_case(&stored)) {
         return Err(if write {
             conflict("IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST")
@@ -68,13 +69,19 @@ async fn existing(
     let id = id
         .filter(|_| valid && status == "COMPLETED")
         .ok_or_else(|| conflict("FISCAL_IDENTITY_INTEGRITY_ERROR"))?;
+    if write { delivery::permit::document(db,id,scope.actor,false).await?; }
     fetch(db, scope, id, kind).await.map(Some)
 }
 
 pub async fn recover(db: &mut PgConnection, scope: &Scope<'_>, body: &Value) -> Result<Value> {
     let key = text(body, "idempotencyKey")?;
+    let (operation, kind) = if matches!(scope.op,Operation::ReadTicketIdentity) {
+        require(delivery::secure() && delivery::permitted(scope.company())
+            && matches!(scope.target.environment, Environment::Sandbox), "INVALID_IDENTITY_QUERY")?;
+        ("fiscal-document.create.ticket","TICKET")
+    } else { (INVOICE,"INVOICE") };
     require(
-        key.len() <= 255 && text(body, "operation")? == INVOICE,
+        key.len() <= 255 && text(body, "operation")? == operation,
         "INVALID_IDENTITY_QUERY",
     )?;
     let hash = if body.get("requestHash").is_some() {
@@ -102,12 +109,12 @@ pub async fn recover(db: &mut PgConnection, scope: &Scope<'_>, body: &Value) -> 
         payload::fields(&body["fiscalPayload"])?;
         None
     };
-    let doc = existing(db, scope, INVOICE, "INVOICE", key, hash, false)
+    let doc = existing(db, scope, operation, kind, key, hash, false)
         .await?
         .ok_or_else(missing)?;
     let mut result = json!({"fiscalDocumentId":doc["id"],"companyId":doc["companyId"],"environment":doc["environment"],
         "documentType":doc["type"],"status":doc["status"],"clave":doc["clave"],"consecutive":doc["consecutive"],
-        "idempotencyKey":key,"operation":INVOICE,"reservationStatus":"COMPLETED"});
+        "idempotencyKey":key,"operation":operation,"reservationStatus":"COMPLETED"});
     if hash.is_some() {
         result["requestHashVerified"] = json!(true);
     } else {
@@ -154,9 +161,12 @@ async fn note_source(
             ),
         "CORRECTION_REFERENCE_INVALID",
     )?;
-    let source=sqlx::query("SELECT id FROM fiscal_documents WHERE id=$1 AND tenant_id=$2 AND company_id=$3
-        AND environment::text=$4 AND type='INVOICE' AND status='ACCEPTED' AND disposed_at IS NULL FOR UPDATE")
+    let source=sqlx::query_scalar::<_,String>("SELECT type::text FROM fiscal_documents WHERE id=$1 AND tenant_id=$2 AND company_id=$3
+        AND environment::text=$4 AND type IN ('INVOICE','TICKET') AND status='ACCEPTED' AND disposed_at IS NULL FOR UPDATE")
         .bind(id).bind(scope.tenant).bind(scope.company()).bind(scope.env()).fetch_optional(&mut *db).await?;
+    if source.as_deref()==Some("TICKET") {
+        return Err(conflict("TICKET_CORRECTION_PENDING_POLICY"));
+    }
     if source.is_none() {
         return Err(Denied::new(404, "CORRECTION_SOURCE_NOT_FOUND"));
     }
@@ -211,6 +221,11 @@ async fn note(
         "code":order["referenceCode"],"reason":order["referenceReason"]});
     if explicit {
         reference["adjustment"] = order["adjustment"].clone();
+        // Preserve issueDate (UTC) for age/identity checks. Existing snapshots
+        // without this marker retain their exact previously signed bytes.
+        if delivery::secure() {
+            reference["sourceXmlDate"]=json!(xml::local_date(text(&doc,"issueDate")?)?);
+        }
         if let Some(detail) = order.get("referenceCodeOther") {
             reference["codeOther"] = detail.clone();
         }
@@ -225,11 +240,19 @@ pub async fn create(
     order: &Value,
 ) -> Result<Reply> {
     let key = idempotency(headers)?;
-    let invoice = matches!(scope.op, Operation::Invoice);
+    let ticket = matches!(scope.op, Operation::Ticket);
+    let invoice = matches!(scope.op, Operation::Invoice | Operation::Ticket);
+    if ticket {
+        if !delivery::order_allowed(scope.target, "TICKET", key) {
+            return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
+        }
+        payload::ticket_shape(order)?;
+    }
     if invoice {
         payload::fields(order)?;
         let version = header(headers, "x-fiscal-payload-contract-version")?;
         let proof = header(headers, "x-fiscal-payload-hash")?;
+        if ticket && (version.is_some() || proof.is_some()) { return Err(bad("INVALID_FISCAL_FIELDS")); }
         if version.is_some() || proof.is_some() {
             require(
                 version.is_some() && proof.is_some(),
@@ -263,9 +286,13 @@ pub async fn create(
         (payload::request(scope, order), None)
     };
     let operation = scope.operation();
-    if let Some(doc) = existing(db, scope, &operation, scope.kind(), key, Some(&hash), true).await?
+    if let Some(mut doc) = existing(db, scope, &operation, scope.kind(), key, Some(&hash), true).await?
     {
+        if ticket { doc["requestHash"]=json!(hash); }
         return Ok((StatusCode::CREATED, doc));
+    }
+    if ticket && order.get("issuancePoint").is_some() {
+        return Err(bad("SANDBOX_ISSUANCE_POINT_INVALID"));
     }
     let issuer: Value = sqlx::query_scalar(include_str!("issuer.sql"))
         .bind(scope.company())
@@ -283,7 +310,13 @@ pub async fn create(
         let (body, id, reference) = note(db, scope, order, &issuer, original).await?;
         (body, Some(id), Some(reference))
     };
-    let totals = payload::totals(&body, invoice)?;
+    let totals = if ticket { payload::ticket_totals(&body)? } else { payload::totals(&body, invoice)? };
+    if !cfg!(feature="lab") {
+        let variant = if ticket {
+            if body["receiver"].is_null() { "ANONYMOUS" } else { "IDENTIFIED" }
+        } else if invoice { "FE" } else { text(order, "adjustment")? };
+        delivery::permit::create(scope,variant,key,&hash,text(&totals,"totalAmount")?)?;
+    }
     let now = reference_age::now(scope.target)?;
     if let Some(reference) = &reference {
         reference_age::check(text(reference, "issueDate")?, now)?;
@@ -305,18 +338,30 @@ pub async fn create(
         $13::text::timestamptz AT TIME ZONE 'UTC',$14,$15::jsonb->'receiver',$15->>'currency',($15->>'exchangeRate')::numeric,
         $15->>'saleCondition',($15->>'creditTermDays')::int,$15->>'paymentMethod',$15->'lines',$16,$17,$18,$19,$20,timezone('UTC',now()))"#)
         .bind(id).bind(scope.tenant).bind(scope.company()).bind(scope.env()).bind(scope.kind()).bind(number.point)
-        .bind(number.branch).bind(number.terminal).bind(number.value).bind(number.consecutive).bind(fiscal_key).bind(security)
-        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).bind(issuer).bind(body).bind(totals)
-        .bind(key).bind(&hash).bind(source).bind(reference).execute(&mut *db).await?;
+        .bind(number.branch).bind(number.terminal).bind(number.value).bind(&number.consecutive).bind(&fiscal_key).bind(security)
+        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).bind(&issuer).bind(&body).bind(&totals)
+        .bind(key).bind(&hash).bind(source).bind(&reference).execute(&mut *db).await?;
     sqlx::query("INSERT INTO fiscal_idempotency_keys(id,tenant_id,company_id,key,api_key_id,operation,request_hash,status,fiscal_document_id,updated_at)
         VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,'COMPLETED',$7,timezone('UTC',now()))")
         .bind(scope.tenant).bind(scope.company()).bind(key).bind(scope.actor).bind(operation).bind(&hash).bind(id).execute(&mut *db).await?;
+    if !cfg!(feature="lab") {
+        delivery::permit::bind(db,scope,id,order,json!({
+            "issuer":issuer,"body":body,"totals":totals,"source":source.map(|v|v.to_string()),"reference":reference,
+            "clave":fiscal_key,"number":number.consecutive,"point":number.point.to_string(),
+            "date":now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+        })).await?;
+    }
     if let Some(source) = source {
         sqlx::query("INSERT INTO fiscal_note_audit(id,tenant_id,company_id,fiscal_document_id,source_document_id,api_key_id,action,request_hash)
             VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7)")
-            .bind(scope.tenant).bind(scope.company()).bind(id).bind(source).bind(scope.actor).bind(format!("{}.CREATED_LAB",scope.kind())).bind(hash).execute(&mut *db).await?;
+            .bind(scope.tenant).bind(scope.company()).bind(id).bind(source).bind(scope.actor).bind(format!("{}.{}",scope.kind(),if delivery::simulation(){"CREATED_LAB"}else{"CREATED_SANDBOX"})).bind(&hash).execute(&mut *db).await?;
     }
-    let created = fetch(db, scope, id, scope.kind()).await?;
+    let mut created = fetch(db, scope, id, scope.kind()).await?;
+    if ticket {
+        created["requestHash"]=json!(hash);
+        let kind=xml::Kind::Ticket;
+        xml::validation::validate(kind, &xml::sale(&created, kind)?).await?;
+    }
     if explicit {
         // Reject invalid XML before committing the number or its reservation.
         let kind = adjustment::kind(scope.op)?;

@@ -12,7 +12,8 @@ fn blocked() -> Denied {
 pub(super) fn enabled(target: Target) -> Result<()> {
     if matches!(target.environment, Environment::Sandbox)
         && delivery::permitted(target.company)
-        && std::env::var("BILLING_SIMULATED_ADJUSTMENTS").as_deref() == Ok("true")
+        && (delivery::route()==Some("STAG") ||
+            (delivery::simulation() && std::env::var("BILLING_SIMULATED_ADJUSTMENTS").as_deref() == Ok("true")))
     {
         Ok(())
     } else {
@@ -79,6 +80,16 @@ fn comparable(mut line: Value) -> Result<Value> {
     Ok(line)
 }
 
+// Only cancellation can use 01. Ordinary amount corrections use 02.
+// Keep the other explicitly supported reasons under their own shape checks.
+fn compatible(mode: &str, reason: &str) -> bool {
+    match reason {
+        "01" => mode == "TOTAL",
+        "02" => matches!(mode, "PARTIAL" | "INCREASE"),
+        _ => true,
+    }
+}
+
 pub(super) fn lines(
     op: Operation<'_>,
     order: &Value,
@@ -93,6 +104,9 @@ pub(super) fn lines(
         ),
         "INVALID_ADJUSTMENT",
     )?;
+    if issuing {
+        require(compatible(mode, text(order, "referenceCode")?), "CORRECTION_REFERENCE_INVALID")?;
+    }
     let sums = payload::calculate(&order["lines"], false, false)?;
     let source = original["lines"]
         .as_array()
@@ -236,6 +250,20 @@ pub(super) async fn verify(db: &mut PgConnection, doc: Document, issuing: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cl02_match_reason_to_correction_before_reserving() {
+        for (op, mode, reason) in [
+            (Operation::CreditNote, "TOTAL", "01"),
+            (Operation::CreditNote, "PARTIAL", "02"),
+            (Operation::DebitNote, "INCREASE", "02"),
+        ] {
+            assert!(compatible(mode, reason));
+            let wrong = if reason == "01" { "02" } else { "01" };
+            let order = json!({"adjustment":mode, "referenceCode":wrong});
+            assert_eq!(lines(op, &order, &Value::Null, true).unwrap_err().code, "CORRECTION_REFERENCE_INVALID");
+        }
+    }
 
     #[test]
     fn an_unmatched_historical_debit_can_only_be_queried() {

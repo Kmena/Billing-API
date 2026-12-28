@@ -1,5 +1,5 @@
-//! The only transport adapter in this rehearsal is a loopback HTTP/1.1
-//! simulator. No proxy, redirect, connection reuse or implicit retries.
+//! Shared token custody. The legacy HTTP loopback simulator is never used
+//! as a fallback for the fixed TLS peer.
 use super::worker::{Job, Outcome};
 use super::*;
 use axum::http::HeaderValue;
@@ -23,16 +23,30 @@ pub struct Provider {
 }
 impl Provider {
     pub fn new() -> Result<Self> {
-        let port = env::var("BILLING_SIMULATOR_PORT")
+        let port = if secure(){
+            https::pin()?;
+            for name in ["SSLKEYLOGFILE","SSL_CERT_FILE","SSL_CERT_DIR","CURL_CA_BUNDLE","OPENSSL_CONF","CURL_SSL_BACKEND"]{
+                if env::var_os(name).is_some(){return Err(blocked())}
+            }
+            0
+        }else{env::var("BILLING_SIMULATOR_PORT")
             .ok()
             .and_then(|s| s.parse().ok())
             .filter(|p| *p > 1024)
-            .ok_or_else(blocked)?;
+            .ok_or_else(blocked)?};
         let vault = fs::canonicalize(env::var("BILLING_TOKEN_DIR").map_err(|_| blocked())?)
             .map_err(|_| blocked())?;
         let m = fs::metadata(&vault).map_err(|_| blocked())?;
-        if !simulation() || !m.is_dir() || m.mode() & 0o077 != 0 {
+        if !enabled() || !m.is_dir() || m.mode() & 0o077 != 0 {
             return Err(blocked());
+        }
+        if let Some(path) = env::var_os("LOCAL_STORAGE_PATH") {
+            let store = fs::canonicalize(path).map_err(|_| blocked())?;
+            let dir = fs::metadata(&store).map_err(|_| blocked())?;
+            if !dir.is_dir() || store.starts_with(&vault) || vault.starts_with(&store)
+                || (m.dev(), m.ino()) == (dir.dev(), dir.ino()) {
+                return Err(blocked());
+            }
         }
         Ok(Self { port, vault })
     }
@@ -46,6 +60,9 @@ impl Provider {
         if token.len() > 8192 || HeaderValue::from_str(token).is_err() {
             return Err(blocked());
         }
+        self.write(j,token)
+    }
+    pub(super) fn write(&self,j:&Job,token:&str)->Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -57,9 +74,24 @@ impl Provider {
     pub fn discard(&self, j: &Job, v: i64) {
         let _ = fs::remove_file(self.path(j, v));
     }
-    pub fn token(&self, j: &Job) -> Option<String> {
-        fs::read_to_string(self.path(j, j.token))
+    pub fn token(&self, j: &Job,secret:&str) -> Option<String> {
+        if !matches!(j.doc.target.environment, Environment::Sandbox) {
+            return None;
+        }
+        let path = self.path(j, j.token);
+        if secure() || simulation() {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() > 65536 { return None; }
+        }
+        fs::read_to_string(path)
             .ok()
+            .and_then(|v| if secure() {
+                https::load(j,&v,secret)
+            } else {
+                // A TLS cache envelope is JSON, never an HTTP bearer token.
+                (v.len() <= 8192 && v.bytes().all(|b| b.is_ascii_alphanumeric() ||
+                    b"-._~+/=".contains(&b))).then_some(v)
+            })
             .filter(|v| !v.is_empty() && HeaderValue::from_str(v).is_ok())
     }
     pub async fn call(&self, j: &Job, body: Value, token: &str) -> Outcome {
@@ -99,6 +131,8 @@ impl Provider {
         let mut out = match r.code {
             401 if j.phase == "TOKEN" => Outcome::review("ERROR_CREDENTIALS"),
             401 if j.phase == "POST" && j.single() => j.unknown("ERROR_TOKEN_EXPIRED", r.delay),
+            401 if j.repeated_unauthorized && matches!(j.phase.as_str(),"QUERY"|"VALIDATE") =>
+                Outcome::review("ERROR_AUTH_REJECTED"),
             401 => j.renew("ERROR_TOKEN_EXPIRED"),
             429 => j.retry("ERROR_RATE_LIMIT", r.delay),
             500..=599 => j.ambiguous("ERROR_PROVIDER", r.delay),
@@ -135,16 +169,29 @@ impl Job {
             format!("/recepcion/{}", self.clave)
         }
     }
-    fn decision(&self, body: &Value) -> Outcome {
+    pub(super) fn decision(&self, body: &Value) -> Outcome {
+        self.decision_for(body, false)
+    }
+
+    pub(super) fn decision_for(&self, body: &Value, tls:bool) -> Outcome {
+        // The HTTPS envelope only mandates clave, fecha and ind-estado.
+        // Optional identifiers must agree. The signed authority document
+        // always has to bind the exact receiver sequence before finality.
         if body["clave"] != self.clave
+            || body.get("companyId").is_some_and(|v|v!=&self.doc.target.company.to_string())
             || (if self.mr() {
-                body["consecutivoReceptor"] != self.sequence
-                    || body["companyId"] != self.doc.target.company.to_string()
+                (!tls && (body.get("companyId").is_none() || body.get("consecutivoReceptor").is_none()))
+                    || ["consecutivoReceptor","consecutivo-receptor","numeroConsecutivoReceptor"].iter()
+                        .any(|k|body.get(*k).is_some_and(|v|v!=&self.sequence))
             } else {
-                !body["consecutivoReceptor"].is_null()
+                ["consecutivoReceptor","consecutivo-receptor","numeroConsecutivoReceptor"].iter()
+                    .any(|k|body.get(*k).is_some_and(|v|!v.is_null()))
             })
         {
             return Outcome::review("ERROR_IDENTITY");
+        }
+        if tls && !body["fecha"].as_str().is_some_and(|s|chrono::DateTime::parse_from_rfc3339(s).is_ok()) {
+            return Outcome::review("ERROR_PROVIDER_CONTRACT");
         }
         let status = match body["ind-estado"].as_str() {
             Some("aceptado") => "ACCEPTED",

@@ -304,6 +304,7 @@ pub(in crate::emission) async fn read(
 ) -> Result<Output> {
     let (op, kind) = match resource {
         "invoices" => (Operation::ReadInvoiceArtifact, Kind::Invoice),
+        "tickets" if delivery::secure() => (Operation::ReadTicket, Kind::Ticket),
         "credit-notes" => (Operation::ReadCreditArtifact, Kind::CreditNote),
         "debit-notes" => (Operation::ReadDebitArtifact, Kind::DebitNote),
         "receiver-messages" => (Operation::ReadReceiverMessage, Kind::Accept),

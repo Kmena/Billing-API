@@ -122,7 +122,7 @@ async fn verify(original: &str, signed: &str, certificate: &str) -> Result<bool>
 
 /// Only server-configured fingerprints of public leaf certificates are
 /// trusted. The inbound helper never receives the buyer's key material.
-pub(super) async fn verify_supplier(invoice: &xml::Supplier) -> Result<()> {
+pub(in crate::emission) async fn verify_supplier(invoice: &xml::Supplier) -> Result<()> {
     let no_trust = || Denied::new(503, "SUPPLIER_TRUST_UNAVAILABLE");
     let config = std::env::var("BILLING_SUPPLIER_CERT_SHA256").map_err(|_| no_trust())?;
     let pins: Vec<_> = config.split(',').collect();
@@ -169,4 +169,20 @@ pub(super) async fn verify_supplier(invoice: &xml::Supplier) -> Result<()> {
         return Err(Denied::new(422, "SUPPLIER_IDENTITY_MISMATCH"));
     }
     xml::validation::signed(Kind::Invoice, &invoice.xml).await
+}
+
+pub(in crate::emission) async fn authority(
+    invoice:&[u8], xml:&str, clave:&str, decision:&str, pin:&str, sequence:Option<&str>,
+) -> Result<bool> {
+    let signed=std::str::from_utf8(invoice).map_err(|_|unavailable())?;
+    let data=json!({"invoice":signed,"xml":xml,"pin":pin,"decision":decision,"clave":clave,"receiverSequence":sequence});
+    let (status,result)=run(
+        "/usr/bin/python3", &["-IB","-c", include_str!("authority.py")],
+        data.to_string().as_bytes(),64,
+    ).await?;
+    match (status,result.as_slice()){
+        (0,b"VERIFIED")=>Ok(false),
+        (0,b"VERIFIED_53")=>Ok(true),
+        _=>Err(Denied::new(422,"FISCAL_AUTHORITY_RESPONSE_INVALID")),
+    }
 }

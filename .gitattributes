@@ -27,3 +27,16 @@ prisma/migrations/20260925000000_p0_economic_activities/migration.sql -text
 prisma/migrations/20261031000000_fix_fiscal_artifact_xml_unique_index/migration.sql -text
 prisma/migrations/20261108000000_add_accepted_fiscal_package_delivery/migration.sql -text
 prisma/migrations/20261107000000_restore_fiscal_superseded_lifecycle/migration.sql -text
+
+# RF-01. SQLx checksums use the bytes installed in LAB. The first six SQL
+# files are indexed as LF and were applied with CRLF. Preserve each later
+# migration as-is, including the mixed terminator in 0703.
+rust/migrations/040[123]_*.sql text eol=crlf
+rust/migrations/0601_*.sql text eol=crlf
+rust/migrations/070[12]_*.sql text eol=crlf
+rust/migrations/070[345]_*.sql -text
+rust/bootstrap/** -text
+rust/vt02/vt02.rs -text
+rust/vt03/*.rs -text
+rust/lab/rf01.openapi.json -text
+rust/lab/rf01-client.mjs -text

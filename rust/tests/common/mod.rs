@@ -27,25 +27,7 @@ pub async fn app(db: &PgPool, tenant: &str, company: Uuid, env: &str, scopes: &[
         .hash_password(raw.as_bytes(), &salt)
         .unwrap()
         .to_string();
-    sqlx::query(
-        "INSERT INTO api_keys (id,tenant_id,name,environment,key_prefix,key_hash,scopes,updated_at)
-        VALUES ($1,$2,'Synthetic',$3::text::\"ApiKeyEnv\",$4,$5,$6,now())",
-    )
-    .bind(id)
-    .bind(Uuid::parse_str(tenant).unwrap())
-    .bind(env)
-    .bind(prefix)
-    .bind(hash)
-    .bind(scopes)
-    .execute(db)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO api_key_companies (api_key_id,company_id) VALUES ($1,$2)")
-        .bind(id)
-        .bind(company)
-        .execute(db)
-        .await
-        .unwrap();
+    provision(db,tenant,company,env,scopes,id,&prefix,&hash).await;
     let mut headers = HeaderMap::new();
     headers.insert("x-api-key", raw.parse().unwrap());
     headers.insert(
@@ -79,4 +61,28 @@ pub async fn connect(max: u32) -> PgPool {
     .unwrap();
     assert!(safe);
     db
+}
+
+/// Accept only an already hashed credential when the test client has sole custody.
+#[allow(clippy::too_many_arguments)]
+pub async fn provision(db:&PgPool,tenant:&str,company:Uuid,env:&str,scopes:&[&str],id:Uuid,prefix:&str,hash:&str){
+    sqlx::query(
+        "INSERT INTO api_keys (id,tenant_id,name,environment,key_prefix,key_hash,scopes,updated_at)
+        VALUES ($1,$2,'Synthetic',$3::text::\"ApiKeyEnv\",$4,$5,$6,now())",
+    )
+    .bind(id)
+    .bind(Uuid::parse_str(tenant).unwrap())
+    .bind(env)
+    .bind(prefix)
+    .bind(hash)
+    .bind(scopes)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO api_key_companies (api_key_id,company_id) VALUES ($1,$2)")
+        .bind(id)
+        .bind(company)
+        .execute(db)
+        .await
+        .unwrap();
 }

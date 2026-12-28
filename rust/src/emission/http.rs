@@ -21,6 +21,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/identity-by-idempotency", get(lookup))
         .route("/identity-by-fiscal-evidence", post(evidence))
         .route("/receiver-messages/{id}", get(status))
+        .route("/{resource}/{id}", get(read_sale))
         .route("/{resource}/{id}/artifacts", get(artifacts))
         .route(
             "/{resource}/{id}/artifacts/{artifact}/download",
@@ -28,7 +29,11 @@ pub fn router(pool: PgPool) -> Router {
         )
         .route("/receiver-messages/{id}/artifacts/{kind}", get(artifacts))
         .route("/{resource}", post(create));
-    Router::new()
+    #[cfg(feature = "lab")]
+    let resources = resources.route("/invoices/{id}/dispose-unsent", post(dispose::handle));
+    let app = Router::new();
+    let app = app.route("/api/v1/tickets", post(create));
+    app
         .route("/api/v1/hacienda/callback", post(delivery::callback))
         .route("/api/v1/invoices", post(create))
         .route(
@@ -98,13 +103,14 @@ pub(super) fn scoped(path: &HashMap<String, String>) -> Result<Target> {
 async fn create(
     State(pool): State<PgPool>,
     Path(path): Params,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(mut body): Json<Value>,
 ) -> Response {
     let resource = path
         .get("resource")
         .map(String::as_str)
-        .unwrap_or("invoices");
+        .unwrap_or(if uri.path() == "/api/v1/tickets" { "tickets" } else { "invoices" });
     let id = correlation(&headers);
     let result = async {
         let destination = if path.is_empty() {
@@ -112,18 +118,33 @@ async fn create(
             let m = body.as_object_mut().unwrap();
             m.remove("companyId");
             m.remove("environment");
-            // The v1 public controller validates the DTO but forwards no point.
-            // Only the company route lets the caller override the default.
-            if let Some(point) = m.remove("issuancePoint") {
+            // Only the historical FE alias drops a validated point. TE must
+            // compare the unmodified command before rejecting new overrides.
+            if resource == "invoices" && let Some(point) = m.remove("issuancePoint") {
                 point_codes(&point)?;
             }
             destination
         } else {
             scoped(&path)?
         };
+        let kind=match resource {
+            "receiver-messages"=>"RECEIVER_MESSAGE", "invoices"=>"INVOICE", "tickets"=>"TICKET", "credit-notes"=>"CREDIT_NOTE","debit-notes"=>"DEBIT_NOTE",
+            _=>"",
+        };
+        if resource != "tickets" && delivery::secure() {
+            let order = header(&headers,"idempotency-key")?.ok_or_else(missing)?;
+            if !path.is_empty() && delivery::cash_preparation(destination, kind, order) {
+                point_codes(&body["issuancePoint"])?;
+                require(body["currency"] == "CRC" && body["saleCondition"] == "01" &&
+                    matches!(body["paymentMethod"].as_str(),Some("01"|"02"|"04")), "INVALID_CASH_INVOICE")?;
+            } else if !delivery::order_allowed(destination,kind,order) {
+                return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"));
+            }
+        }
         let xml;
         let op = match resource {
             "invoices" => Operation::Invoice,
+            "tickets" if delivery::secure() => Operation::Ticket,
             "credit-notes" => {
                 // The STAG HTTP DTO calls the service's referenceReason "reason".
                 if let Some(fields) = body.as_object_mut()
@@ -182,7 +203,9 @@ async fn lookup(
             &pool,
             &headers,
             scoped(&path)?,
-            Operation::ReadInvoiceIdentity,
+            if body["operation"]=="fiscal-document.create.ticket" && delivery::secure() {
+                Operation::ReadTicketIdentity
+            } else { Operation::ReadInvoiceIdentity },
             &body,
             id,
         )
@@ -208,7 +231,9 @@ async fn evidence(
             &pool,
             &headers,
             scoped(&path)?,
-            Operation::ReadInvoiceIdentity,
+            if body["operation"]=="fiscal-document.create.ticket" && delivery::secure() {
+                Operation::ReadTicketIdentity
+            } else { Operation::ReadInvoiceIdentity },
             &body,
             id,
         )
@@ -217,6 +242,24 @@ async fn evidence(
     .await;
     response(id, result, false)
 }
+async fn read_sale(State(pool): State<PgPool>, Path(path): Params, headers: HeaderMap) -> Response {
+    let id=correlation(&headers);
+    let result=async {
+        let target=scoped(&path)?;
+        if !delivery::secure() || !delivery::permitted(target.company) || !matches!(target.environment,Environment::Sandbox) {
+            return Err(missing())
+        }
+        let op=match path["resource"].as_str(){
+            "tickets"=>Operation::ReadTicket,
+            "credit-notes"=>Operation::ReadCreditArtifact,
+            "debit-notes"=>Operation::ReadDebitArtifact,
+            _=>return Err(missing())
+        };
+        execute(&pool,&headers,target,op,&json!({"id":path["id"]}),id).await
+    }.await;
+    response(id,result,false)
+}
+
 async fn status(State(pool): State<PgPool>, Path(path): Params, headers: HeaderMap) -> Response {
     let id = correlation(&headers);
     let result = async {
@@ -246,8 +289,17 @@ async fn prepare_xml(
             FROM fiscal_documents d JOIN api_keys k ON k.tenant_id=d.tenant_id JOIN api_key_companies a
             ON a.api_key_id=k.id AND a.company_id=d.company_id WHERE d.id=$1 AND k.id=$2")
             .bind(id).bind(key.id).fetch_optional(&pool).await?.ok_or_else(missing)?;
+        if delivery::secure(){
+            let order:String=sqlx::query_scalar("SELECT idempotency_key FROM fiscal_documents WHERE id=$1")
+                .bind(id).fetch_one(&pool).await?;
+            let destination = target(&company.to_string(),&environment)?;
+            if !delivery::order_allowed(destination,&ty,&order) &&
+                !delivery::cash_preparation(destination,&ty,&order) {
+                return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"))
+            }
+        }
         let kind=match ty.as_str(){
-            "INVOICE"=>xml::Kind::Invoice,"CREDIT_NOTE"=>xml::Kind::CreditNote,
+            "INVOICE"=>xml::Kind::Invoice,"TICKET" if delivery::secure()=>xml::Kind::Ticket,"CREDIT_NOTE"=>xml::Kind::CreditNote,
             "DEBIT_NOTE"=>xml::Kind::DebitNote,_=>return Err(missing())
         };
         let signed=signing::sign(&pool,&headers,target(&company.to_string(),&environment)?,kind,id).await?;

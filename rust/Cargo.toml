@@ -17,6 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 base64 = "0.22"
 form_urlencoded = "1"
 rand = "0.8"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "json", "runtime-tokio", "uuid", "migrate"] }
@@ -25,3 +26,10 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[build-dependencies]
+sha2 = "0.10"
+
+[[example]]
+name = "vt04_seed"
+required-features = ["lab"]

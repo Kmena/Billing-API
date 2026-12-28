@@ -41,6 +41,11 @@ pub enum Decision {
 #[derive(Clone, Copy)]
 pub enum Operation<'a> {
     Invoice,
+    #[cfg(feature = "lab")]
+    DisposeInvoice,
+    Ticket,
+    ReadTicket,
+    ReadTicketIdentity,
     CreditNote,
     DebitNote,
     Respond {
@@ -68,6 +73,11 @@ impl Operation<'_> {
     // caller-supplied permission string.
     pub(crate) fn policy(self) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
+            Self::Ticket => ("ticket.create","tickets:write",Some("TICKET")),
+            Self::ReadTicket => ("ticket.read","tickets:read",None),
+            Self::ReadTicketIdentity => ("ticket.identity.read","tickets:read",None),
+            #[cfg(feature = "lab")]
+            Self::DisposeInvoice => ("invoice.dispose-unsent", "invoices:write", None),
             Self::Invoice => ("invoice.create", "invoices:write", Some("INVOICE")),
             Self::CreditNote => (
                 "credit-note.create",
@@ -180,9 +190,35 @@ async fn receiver_matches(
 
 pub(crate) struct Event {
     id: Uuid,
+    delivery: Option<DeliveryIntent>,
     pub(crate) actor: Option<Uuid>,
     pub(crate) tenant: Option<Uuid>,
     settings: Value,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DeliveryIntent {
+    Submit,
+    Read,
+    Reconcile,
+}
+
+impl DeliveryIntent {
+    pub(crate) fn action(self, operation: Operation<'_>) -> String {
+        let base = match operation {
+            Operation::Invoice => "invoice",
+            Operation::Ticket => "ticket",
+            Operation::CreditNote => "credit-note",
+            Operation::DebitNote => "debit-note",
+            _ => return operation.policy().0.to_owned(),
+        };
+        let intent = match self {
+            Self::Submit => "submit",
+            Self::Read => "read",
+            Self::Reconcile => "reconcile",
+        };
+        format!("{base}.submission.{intent}")
+    }
 }
 
 /// Audit even denials. Never copy headers, XML, SQL errors, references or
@@ -191,10 +227,16 @@ impl Event {
     pub(crate) fn new() -> Self {
         Self {
             id: Uuid::new_v4(),
+            delivery: None,
             actor: None,
             tenant: None,
             settings: Value::Null,
         }
+    }
+
+    // Audit labels never change the scope used by authorize().
+    pub(crate) fn delivery(intent: DeliveryIntent) -> Self {
+        Self { delivery: Some(intent), ..Self::new() }
     }
 
     pub(crate) async fn record(
@@ -205,6 +247,7 @@ impl Event {
         result: &Result<Allowed, Denied>,
     ) -> Result<(), sqlx::Error> {
         let (action, scope, series) = operation.policy();
+        let action = self.delivery.map_or_else(|| action.to_owned(), |intent| intent.action(operation));
         let (status, code, info) = match result {
             Ok(ok) => (200, "ALLOWED", &ok.readiness),
             Err(err) => (err.status, err.code.as_str(), &err.readiness),

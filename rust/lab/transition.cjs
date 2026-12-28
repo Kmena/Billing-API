@@ -39,7 +39,7 @@ async function route(mode) {
       mode === 'pause'
         ? ''
         : `
-      location ~ ^/(health/ready|api/v1/(invoices|fiscal-documents/[0-9a-f-]+|companies/[0-9a-f-]+/fiscal-documents/SANDBOX/invoices(/[0-9a-f-]+/(submit|submission|artifacts(/[0-9a-f-]+/download)?))?))$ {
+      location ~ ^/(health/ready|api/v1/(invoices|fiscal-documents/[0-9A-Fa-f-]+|companies/[0-9A-Fa-f-]+/fiscal-documents/SANDBOX/invoices(/[0-9A-Fa-f-]+/(submit|submission|artifacts(/[0-9A-Fa-f-]+/download)?))?))$ {
         if ($request_method !~ ^(GET|POST)$) { return 405; }
         proxy_pass http://127.0.0.1:3002;
       }`;

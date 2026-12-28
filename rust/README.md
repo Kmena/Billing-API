@@ -1,3 +1,19 @@
+# CL02 · Alcance actual de RF-01
+
+El perfil nativo de Billing procesa FE, NC total o parcial y ND sobre FE, TE con o sin receptor y MR 05, 06 o 07. Las notas sobre TE siguen bloqueadas antes de reservar numeración. El perfil de laboratorio utiliza simuladores. Ninguna compilación, prueba, clave M2M o configuración equivale a autorización fiscal. No existe ruta de producción en este conector.
+
+La orden en SANDBOX requiere permiso expreso del operador, restringido por inquilino, empresa, actor, origen, operación, familia, variante, identidad idempotente, huella de contenido, importe y ventana temporal. Una repetición exige la misma identidad y contenido. El documento y el firmado se cotejan con evidencia transaccional antes de proseguir. Tras una reserva de POST, renovar una ventana vencida solo permite consulta con un permiso expreso de consulta, con inicio posterior o igual al vencimiento y el mismo expediente. Se conserva la reserva original, también ante incertidumbre.
+
+### Custodia y recuperación
+
+Congelar API, trabajadores y admisión antes del mantenimiento. La herramienta privada [fiscal_setup](examples/fiscal_setup.rs) exige una base dedicada, rol de mantenimiento aislado y ninguna operación pendiente. Los roles de aplicación carecen de acceso a `rf01_maintenance`, incluido por herencia. La sustitución individual o conjunta comprueba únicamente el material resultante y sus referencias, vigencia y titularidad. El historial Argon2id permanece en el esquema privado. Solo el commit confirmado y una relectura en proceso nuevo permiten considerar lista la configuración local. La revocación y la rotación externas requieren su propia gestión y evidencia.
+
+Si falta el historial privado o resulta incompleto, quedan bloqueados la comprobación y el cambio de referencias. Mantener la congelación. Restaurar el conjunto coherente desde respaldo protegido y verificar todas las versiones, auditoría, reservas, XML, series y máximos antes de revalidar. Para instalaciones antiguas sin ese historial, exigir una migración de custodia aprobada con conciliación independiente de las versiones y pruebas de no reutilización. Si falta evidencia, conservar el bloqueo. Nunca reinicializar una instalación poblada, retroceder series, volver a asignar números ni reciclar referencias. Las órdenes previas sin sellos de contenido requieren conciliación separada.
+
+## Antecedentes
+
+Los apartados siguientes documentan pilotos y ensayos anteriores. Sus instrucciones particulares quedan circunscritas a sus escenarios históricos. Prevalecen el alcance y los controles de CL02.
+
 # Piloto de lecturas · QQ 02
 
 La [biblioteca de acceso de QQ 03](#acceso-previo-a-la-emisión--qq-03) comparte la autenticación del piloto. El proxy y el binario del piloto conservan sus dos rutas de lectura.
@@ -338,3 +354,27 @@ node --env-file=.env.qubix.local rust/lab/issuer.cjs transition
 ```
 
 Solo el primer comando verifica en pausa que, sin consumidor, el observador devuelve `BATCH_STALLED` y las tablas fiscales y los contadores permanecen intactos. Al reanudar, introduce dos segundos de latencia local por confirmación de intento mediante un disparador limitado a la base temporal. La demora mínima de las 23 confirmaciones es de 46 s. Compara los 250 sondeos originales y la observación de conjunto sobre la misma ejecución. La prueba ordinaria carece de ese disparador y de la pausa de control. Ninguna variante cambia las políticas de entrega, los tiempos HTTP o el presupuesto del lanzador.
+
+## VT04 · Una FE consolidada y su seguimiento
+
+Esta ruta es distinta del piloto de lectura. El cliente local de Afiliaciones usa el API v1 de Rust en `http://billing-api:3000`. Desde la vista de períodos, la confirmación registra la orden con su punto de emisión, líneas y receptor. El despachador crea la FE por idempotencia, prepara el XML con validación XSD, firma y verificación, solicita una entrega y sigue el mismo expediente. En Pagos → Por cobrar se puede recuperar el XML firmado y, tras una resolución autenticada, el de respuesta. Se requieren los permisos de pagos y de consulta fiscal. El estado de preparación conserva su función comercial. La decisión fiscal y la referencia externa se actualizan junto con la auditoría.
+
+### Componentes y condiciones de arranque
+
+- Construir desde este directorio completo. [build.rs](build.rs) verifica las huellas de los cortes congelados con saltos LF. Extrae el protocolo y libcurl de [VT03](vt03/main.rs) y [su transporte](vt03/tls.rs), que mantienen la validación del token y destinos de VT01. Solo al compilar el laboratorio extrae la preparación del emisor de [VT02](vt02/vt02.rs). No se ejecutan programas de diagnóstico en el servicio. Para el flujo de FE, se conserva [la firma habitual](src/emission/signing) y el almacenamiento local. El [trabajador](src/emission/delivery/worker.rs) decide la fase, y [el adaptador HTTPS](src/emission/delivery/https.rs) llama directamente a libcurl.
+- Imagen de herramientas `qx-billing-rust:06`, base Linux Debian con libcurl, validador XML Schema 1.1, xmlsec, lxml, cryptography y verificación Java. Se necesitan todas las migraciones del esquema de Billing y las de [SQLx](migrations), incluida `0703_tls_orders.sql`. El emisor de prueba se crea solo en una base nueva denominada `vt04` con `cargo build --release --offline --locked --features lab --example vt04_seed`. Recibe material sintético por stdin. La aplicación conserva la clave M2M. El aprovisionador recibe solo su prefijo y hash Argon2id. La salida `/exchange/app.json` es privada de Billing. No imprimir el archivo ni los secretos.
+- Los servicios son `billing-read` con `BILLING_PROCESS=api` y `billing-worker`. Usan `DATABASE_URL`, un almacén compartido persistente `LOCAL_STORAGE_PATH`, las referencias de secretos de la empresa, un directorio restringido `BILLING_TOKEN_DIR` para los trabajadores, `BILLING_STAG_ALLOWED_COMPANY_ID` y `SPEC10_SINGLE_STAG_POST=true`. El trabajador exige en `BILLING_HACIENDA_CERT_SHA256` la huella SHA-256 de los bytes DER del certificado firmante autorizado, obtenida por una vía confiable independiente para ese entorno. Es distinta de la confianza de TLS y debe renovarse de forma controlada. Nunca adoptar el certificado incluido en una respuesta como nueva ancla.
+- `--features lab` sustituye las dos autoridades por el único origen fijo `https://vt04-sim:8443` y requiere `BILLING_TRANSPORT=SIMULATOR_TLS`, `NODE_ENV=test`, `USE_REAL_HACIENDA=false`, `EMAIL_USE_REAL=false`. Montar la CA TLS de prueba exclusivamente en los contenedores aislados. Usar credenciales sintéticas. El perfil sin selector conserva el simulador HTTP anterior para regresión. No se cambia de transporte tras un fallo.
+- Afiliaciones requiere el perfil local de prepago v1 SANDBOX y el punto autorizado. Activar `BILLING_CONSOLIDATED_SIMULATED=true` junto con el interruptor de despacho consolidado solo en LAB. Se separan las filas `V1_SIMULATOR_TLS` y las órdenes `sim-cobros-` de los expedientes sin simulación.
+
+### Autorización, continuidad y límites
+
+En VT04, Afiliaciones limitaba la FE consolidada a un solo período a crédito y a coincidencia exacta de cliente, punto, período e importe. CL02 mantiene las condiciones comerciales de ese origen y añade el permiso concreto del operador definido al inicio. El identificador por sí solo resulta insuficiente.
+
+Las filas de `fiscal_attempts` se confirman antes de cada solicitud. La ausencia previa exige clave coincidente en 404 o el 400 literal observado, sin cuerpo y con causa única. `fiscal_tls_orders` vincula la orden a la clave y al SHA del firmado. La reserva incluye la versión del arrendamiento y no vuelve a liberarse. Tras acuse, incertidumbre o caída durante POST solo caben consulta o revisión. Un 401 del GET renueva el token por una fase con presupuesto propio. Un 401 repetido de la misma fase se escala. La vista `fiscal_tls_timing` muestra tiempos y el aviso −53 sin alterar la fecha fiscal.
+
+La respuesta se verifica antes de proyectar un estado terminal. Se exige la firma del documento y de las propiedades XAdES, la clave de FE, ambas identificaciones, importes e indicador de resolución. Se conservan bytes y huellas de ambos XML. El anclaje por certificado no consulta revocación en línea. El resultado simulado no acredita STAG.
+
+### Regresión aislada
+
+Usar la imagen y el caché de Cargo locales, `--pull never --network none` y temporales privados. Ejecutar `cargo test --release --locked --offline --lib` y repetir con `--features lab`. Para el doble TLS añadir exclusivamente al contenedor `--add-host vt04-sim:127.0.0.1 --tmpfs /etc/ssl/certs`. Allí, con `/tmp` y target escribibles, ejecutar `python3 -IB tests/vt04_authority.py` y `python3 -IB tests/vt04_tls.py`. El segundo programa genera su CA efímera, llama al adaptador Rust mediante su prueba de integración explícita y comprueba la secuencia HTTP exacta.

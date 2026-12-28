@@ -12,6 +12,7 @@ use std::fmt::Write;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Invoice,
+    Ticket,
     CreditNote,
     DebitNote,
     Accept,
@@ -23,6 +24,7 @@ impl Kind {
     pub(super) fn operation(self, invoice_xml: &str) -> Operation<'_> {
         let decision = match self {
             Self::Invoice => return Operation::Invoice,
+            Self::Ticket => return Operation::Ticket,
             Self::CreditNote => return Operation::CreditNote,
             Self::DebitNote => return Operation::DebitNote,
             Self::Accept => Decision::Accept,
@@ -37,6 +39,7 @@ impl Kind {
     fn root(self) -> &'static str {
         match self {
             Self::Invoice => "FacturaElectronica",
+            Self::Ticket => "TiqueteElectronico",
             Self::CreditNote => "NotaCreditoElectronica",
             Self::DebitNote => "NotaDebitoElectronica",
             _ => "MensajeReceptor",
@@ -45,6 +48,7 @@ impl Kind {
     fn code(self) -> &'static str {
         match self {
             Self::Invoice => "01",
+            Self::Ticket => "04",
             Self::DebitNote => "02",
             Self::CreditNote => "03",
             Self::Accept => "05",
@@ -106,7 +110,7 @@ impl Xml {
     }
 }
 
-fn local_date(utc: &str) -> Result<String> {
+pub(super) fn local_date(utc: &str) -> Result<String> {
     let date = DateTime::parse_from_rfc3339(utc).map_err(|_| bad("FISCAL_XML_INVALID_DATE"))?;
     let local = date
         .to_utc()
@@ -178,7 +182,7 @@ pub(super) async fn render(
     let mut xml = Xml::new(kind);
     let op = kind.operation("");
     if !matches!(target.environment, Environment::Sandbox)
-        || (matches!(kind, Kind::CreditNote | Kind::DebitNote) && !cfg!(feature = "lab"))
+        || (matches!(kind, Kind::Ticket | Kind::CreditNote | Kind::DebitNote) && !cfg!(feature = "lab") && !delivery::permitted(target.company))
     {
         return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
     }

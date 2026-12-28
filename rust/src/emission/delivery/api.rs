@@ -21,7 +21,7 @@ pub(in crate::emission) async fn submission(
         let target=scoped(&path)?;
         let resource=path["resource"].as_str();
         let ty=match resource {
-            "invoices"=>"INVOICE","credit-notes"=>"CREDIT_NOTE","debit-notes"=>"DEBIT_NOTE",
+            "invoices"=>"INVOICE","tickets" if secure()=>"TICKET","credit-notes"=>"CREDIT_NOTE","debit-notes"=>"DEBIT_NOTE",
             "receiver-messages" if uri.path().ends_with("/reconcile")=>"RECEIVER_ACCEPT",
             _=>return Err(missing()),
         };
@@ -32,7 +32,10 @@ pub(in crate::emission) async fn submission(
         sqlx::query("SELECT k.id FROM api_keys k JOIN tenants t ON t.id=k.tenant_id
              JOIN api_key_companies a ON a.api_key_id=k.id JOIN companies c ON c.id=a.company_id AND c.tenant_id=k.tenant_id
              WHERE k.id=$1 AND c.id=$2 FOR SHARE OF k,t,c,a").bind(key.id).bind(target.company).execute(&mut *tx).await?;
-        let mut event=Event::new();
+        let intent = if method == Method::GET { access::DeliveryIntent::Read }
+            else if uri.path().ends_with("/submit") { access::DeliveryIntent::Submit }
+            else { access::DeliveryIntent::Reconcile };
+        let mut event = if simulation() { Event::delivery(intent) } else { Event::new() };
         // Reconciliation both acts on the command and returns its projection.
         // Authorize both under the same locks before looking up any MR. Log
         // one decision only, so a denied read cannot leave a success event.
@@ -46,7 +49,14 @@ pub(in crate::emission) async fn submission(
                 .bind(doc.id).bind(doc.tenant).bind(target.company).bind(target.environment.name()).bind(ty).fetch_optional(&mut *tx).await?
         };
         if method==Method::POST{
+            permit::document(&mut tx,doc.id,key.id,mr).await?;
             if !permitted(target.company)||!matches!(target.environment,Environment::Sandbox){return Err(blocked())}
+            if ty == "INVOICE" && simulation() && sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT FROM fiscal_documents WHERE id=$1 AND tenant_id=$2 AND company_id=$3
+                 AND type='INVOICE' AND environment='SANDBOX' AND idempotency_key LIKE 'cash-sale-%')")
+                .bind(doc.id).bind(doc.tenant).bind(target.company).fetch_one(&mut *tx).await? {
+                return Err(blocked());
+            }
             if uri.path().ends_with("/submit") {
                 if sid.is_none(){sid=Some(admit(&mut tx,doc,key.id,id,ty).await?)}
             } else {
@@ -105,9 +115,19 @@ async fn admit(
         SELECT gen_random_uuid(),d.tenant_id,d.company_id,d.id,d.environment,d.type,d.clave,x.signed_xml_sha256,x.signed_xml_storage_key,
         'QUEUED',timezone('UTC',now()),timezone('UTC',now()) FROM fiscal_documents d JOIN fiscal_xml_artifacts x ON x.fiscal_document_id=d.id
         WHERE d.id=$1 AND x.signed_xml_sha256=$2 AND x.signing_certificate_id=$3 AND x.signature_verified_at IS NOT NULL RETURNING id")
-        .bind(doc.id).bind(signed.digest).bind(signed.certificate).fetch_one(&mut *db).await?;
-    sqlx::query("INSERT INTO fiscal_jobs(id,submission_id,actor_id,phase,correlation_id,policy) VALUES(gen_random_uuid(),$1,$2,'TOKEN',$3,$4)")
-        .bind(sid).bind(actor).bind(id).bind(policy()?).execute(db).await?;
+        .bind(doc.id).bind(&signed.digest).bind(signed.certificate).fetch_one(&mut *db).await?;
+    let job:Uuid=sqlx::query_scalar("INSERT INTO fiscal_jobs(id,submission_id,actor_id,phase,correlation_id,policy)
+        VALUES(gen_random_uuid(),$1,$2,'TOKEN',$3,$4) RETURNING id")
+        .bind(sid).bind(actor).bind(id).bind(policy()?).fetch_one(&mut *db).await?;
+    if secure() {
+        let order:String=sqlx::query_scalar("INSERT INTO fiscal_tls_orders(job_id,document_id,company_id,tenant_id,
+            route,idempotency_key,clave,signed_sha256)
+            SELECT $1,id,company_id,tenant_id,$2,idempotency_key,clave,$3 FROM fiscal_documents
+            WHERE id=$4 AND type::text=$5 AND environment='SANDBOX' RETURNING idempotency_key")
+            .bind(job).bind(route()).bind(&signed.digest).bind(doc.id).bind(ty).fetch_one(&mut *db).await?;
+        if !order_allowed(doc.target,ty,&order) { return Err(blocked()); }
+        permit::job(db,job,doc.id,actor,false).await?;
+    }
     Ok(sid)
 }
 
@@ -123,6 +143,7 @@ async fn reconcile(
         AND CASE WHEN $3 THEN j.receiver_message_id ELSE j.submission_id END=$4 FOR UPDATE OF j")
         .bind(doc.tenant).bind(doc.target.company).bind(mr).bind(sid).fetch_optional(&mut *db).await?.ok_or_else(not_found)?;
     let job: Uuid = row.try_get("id")?;
+    permit::job(db,job,doc.id,actor,mr).await?;
     if matches!(
         row.try_get::<&str, _>("status")?,
         "ACCEPTED" | "REJECTED" | "FINISHED" | "SUPERSEDED"
@@ -178,6 +199,19 @@ async fn reconcile(
     Ok(())
 }
 
+// "enqueued" in v1 is the presence of a pending cursor, never the result of
+// publishing a new job. Keep the original bit and clarify it for LAB clients.
+fn callback_receipt(pending: bool, lab: bool) -> Value {
+    let mut reply = json!({"accepted":true,"enqueued":pending});
+    if lab {
+        reply["contractVersion"] = json!("fiscal-callback.v1.1");
+        reply["existingCursor"] = json!(pending);
+        reply["newJob"] = json!(false);
+        reply["outcome"] = json!(if pending { "EXISTING_CURSOR" } else { "NO_PENDING_CURSOR" });
+    }
+    reply
+}
+
 pub(in crate::emission) async fn callback(
     State(pool): State<PgPool>,
     headers: HeaderMap,
@@ -186,7 +220,7 @@ pub(in crate::emission) async fn callback(
     let id = correlation(&headers);
     let result=async{
         let clave=body["clave"].as_str().filter(|s|digits(s,50)).ok_or_else(||bad("HACIENDA_CALLBACK_INVALID_CLAVE"))?;
-        // An unsigned hint can only recover an existing inquiry. Never trust
+        // An unsigned hint can only acknowledge an existing inquiry. Never trust
         // payload status, lift a rate limit, or revive a terminal decision.
         let seq=body.get("consecutivoReceptor").map(|v|v.as_str().filter(|s|digits(s,20)).ok_or_else(||bad("INVALID_SEQUENCE"))).transpose()?;
         let company=env::var("BILLING_STAG_ALLOWED_COMPANY_ID").ok().and_then(|s|Uuid::parse_str(&s).ok()).filter(|c|permitted(*c)).ok_or_else(blocked)?;
@@ -195,7 +229,43 @@ pub(in crate::emission) async fn callback(
         FROM fiscal_work WHERE clave=$1 AND environment='SANDBOX' AND result IS NULL AND post_count>0 AND company_id=$4
         AND CASE WHEN $2::text IS NULL THEN submission_id IS NOT NULL ELSE receiver_message_id IS NOT NULL AND sequence=$2 END")
             .bind(clave).bind(seq).bind(id.to_string()).bind(company).execute(&pool).await?.rows_affected();
-        Ok((StatusCode::OK,json!({"accepted":true,"enqueued":count==1})))
+        Ok((StatusCode::OK,callback_receipt(count == 1, simulation())))
     }.await;
     response(id, result, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_audit_differentiates_intent_without_changing_authority() {
+        use access::DeliveryIntent::*;
+        for (op, kind, scope) in [
+            (Operation::Invoice, "invoice", "invoices:write"),
+            (Operation::Ticket, "ticket", "tickets:write"),
+            (Operation::CreditNote, "credit-note", "credit-notes:write"),
+            (Operation::DebitNote, "debit-note", "debit-notes:write"),
+        ] {
+            assert_eq!(op.policy().0, format!("{kind}.create"));
+            for (intent, name) in [(Read,"read"), (Submit,"submit"), (Reconcile,"reconcile")] {
+                assert_eq!(intent.action(op), format!("{kind}.submission.{name}"));
+                assert_eq!(op.policy().1, scope);
+            }
+        }
+        assert_eq!(Reconcile.action(Operation::ReconcileReceiverMessage),"receiver-message.reconcile");
+    }
+
+    #[test]
+    fn duplicate_callback_never_claims_a_new_job() {
+        for pending in [true,false] {
+            let first = callback_receipt(pending,true);
+            assert_eq!(first, callback_receipt(pending,true));
+            assert_eq!(first["existingCursor"],pending);
+            assert_eq!(first["enqueued"],pending);
+            assert_eq!(first["newJob"],false);
+            assert_eq!(first["outcome"],if pending { "EXISTING_CURSOR" } else { "NO_PENDING_CURSOR" });
+            assert_eq!(callback_receipt(pending,false),json!({"accepted":true,"enqueued":pending}));
+        }
+    }
 }

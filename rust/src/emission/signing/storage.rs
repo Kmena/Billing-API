@@ -12,7 +12,7 @@ use std::{
 fn unavailable() -> Denied {
     Denied::new(503, "FISCAL_STORAGE_NOT_READY")
 }
-fn root() -> Result<PathBuf> {
+pub(super) fn root() -> Result<PathBuf> {
     let path = std::env::var_os("LOCAL_STORAGE_PATH").ok_or_else(unavailable)?;
     let root = fs::canonicalize(path).map_err(|_| unavailable())?;
     if !root.is_dir() || std::env::var_os("STORAGE_TYPE").is_some_and(|v| v != "local") {
@@ -41,12 +41,31 @@ pub(super) struct File {
 pub(in crate::emission) struct Publication {
     created: Vec<(PathBuf, fs::Metadata)>,
     committing: bool,
+    // PREPARE_MR holds both XML objects in memory until all blocking SQL
+    // (including TLS order binding) has succeeded under the same lease.
+    staged: Option<Vec<(String, Vec<u8>)>>,
 }
 
 impl Publication {
+    pub(super) fn staged() -> Self {
+        Self { staged: Some(Vec::new()), created: Vec::new(), committing: false }
+    }
+
+    pub(super) fn receiver_objects(&mut self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.staged.take().ok_or_else(unavailable)
+    }
+
     pub(super) fn store(&mut self, bytes: &[u8]) -> Result<File> {
-        let root = root()?;
         let key = format!("{}.xml", Uuid::new_v4());
+        if let Some(staged) = &mut self.staged {
+            staged.push((key.clone(), bytes.to_vec()));
+            return Ok(File { key, digest: format!("{:x}", Sha256::digest(bytes)), size: bytes.len() as i32 });
+        }
+        self.write(key, bytes)
+    }
+
+    fn write(&mut self, key: String, bytes: &[u8]) -> Result<File> {
+        let root = root()?;
         let pending = root.join(format!(".{key}.tmp"));
         let mut file = fs::OpenOptions::new()
             .write(true)

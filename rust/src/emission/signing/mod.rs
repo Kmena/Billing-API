@@ -1,11 +1,16 @@
 //! Local signing boundary. No HTTP input can specify arbitrary XML, secret
 //! references or the recipient. Only pending, previously authorized orders.
 mod engine;
+pub(in crate::emission) use engine::{authority,verify_supplier};
 mod evidence;
 mod preparation;
 pub(super) use evidence::{check_original, save_response, stored_response};
 pub(super) use storage::Publication;
 mod storage;
+mod receiver_lease;
+mod receiver_journal;
+pub(super) use receiver_journal::{pending as mr_pending, recover as recover_mr};
+pub(super) use receiver_lease::ReceiverLease;
 use super::*;
 use storage::File;
 use tokio::sync::Semaphore;
@@ -48,44 +53,45 @@ async fn audit(
 /// Provisioner-only boundary, never mounted on the M2M router. Secrets must
 /// already exist at the v1 references for this company and fingerprint.
 pub async fn activate(pool: &PgPool, tenant: Uuid, target: Target, fp: &str) -> Result<Uuid> {
+    let mut tx = pool.begin().await?;
+    match activate_in(&mut tx,tenant,target,fp).await {
+        Ok(id) => {
+            tx.commit().await?;
+            Ok(id)
+        }
+        Err(err) => {
+            tx.rollback().await?;
+            let mut db=pool.acquire().await?;
+            audit(&mut db,tenant,target,None,"fiscal-certificate.activation-rejected",target.company,&err.code).await?;
+            Err(err)
+        }
+    }
+}
+
+/// Frozen maintenance owns the outer transaction. Never commit a certificate
+/// or its activation audit independently from the rest of a replacement.
+pub async fn activate_in(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,tenant:Uuid,target:Target,fp:&str)->Result<Uuid> {
     if !matches!(target.environment, Environment::Sandbox) {
         return Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"));
     }
     let _slot = SLOTS.acquire().await.unwrap();
-    let mut tx = pool.begin().await?;
     sqlx::query("SELECT id FROM companies WHERE id=$1 AND tenant_id=$2 FOR UPDATE")
         .bind(target.company)
         .bind(tenant)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    let company = identity(&mut tx, tenant, target).await?;
-    let metadata = match engine::process(target, fp, &company, None).await {
-        Ok(data) => data,
-        Err(err) => {
-            audit(
-                &mut tx,
-                tenant,
-                target,
-                None,
-                "fiscal-certificate.activation-rejected",
-                target.company,
-                &err.code,
-            )
-            .await?;
-            tx.commit().await?;
-            return Err(err);
-        }
-    };
+    let company = identity(&mut **tx, tenant, target).await?;
+    let metadata = engine::process(target, fp, &company, None).await?;
     let env = target.environment.name();
     let previous:Option<(Uuid,Option<String>)>=sqlx::query_as("SELECT id,fingerprint_sha256 FROM fiscal_signing_certificates
         WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND status='ACTIVE' FOR UPDATE")
-        .bind(tenant).bind(target.company).bind(env).fetch_optional(&mut *tx).await?;
+        .bind(tenant).bind(target.company).bind(env).fetch_optional(&mut **tx).await?;
     if let Some((id, old)) = &previous {
         if old.as_deref() == Some(fp) {
             return Ok(*id);
         }
         sqlx::query("UPDATE fiscal_signing_certificates SET status='REPLACED',updated_at=timezone('UTC',clock_timestamp()) WHERE id=$1")
-            .bind(id).execute(&mut *tx).await?;
+            .bind(id).execute(&mut **tx).await?;
     }
     let base = format!("fiscal-certs/{}/{}", target.company, env.to_lowercase());
     let id = Uuid::new_v4();
@@ -97,15 +103,15 @@ pub async fn activate(pool: &PgPool, tenant: Uuid, target: Target, fp: &str) -> 
         $9,$10,timezone('UTC',clock_timestamp()),timezone('UTC',clock_timestamp()))"#)
         .bind(id).bind(tenant).bind(target.company).bind(env)
         .bind(format!("{base}/cert-{fp}")).bind(format!("{base}/pin-{fp}")).bind(fp)
-        .bind(metadata).bind(company.0).bind(company.1).execute(&mut *tx).await?;
+        .bind(metadata).bind(company.0).bind(company.1).execute(&mut **tx).await?;
     if let Some((old, _)) = previous {
         sqlx::query("UPDATE fiscal_signing_certificates SET replaced_by_id=$1 WHERE id=$2")
             .bind(id)
             .bind(old)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         audit(
-            &mut tx,
+            &mut **tx,
             tenant,
             target,
             None,
@@ -116,7 +122,7 @@ pub async fn activate(pool: &PgPool, tenant: Uuid, target: Target, fp: &str) -> 
         .await?;
     }
     audit(
-        &mut tx,
+        &mut **tx,
         tenant,
         target,
         None,
@@ -125,7 +131,6 @@ pub async fn activate(pool: &PgPool, tenant: Uuid, target: Target, fp: &str) -> 
         "ACTIVE",
     )
     .await?;
-    tx.commit().await?;
     Ok(id)
 }
 
@@ -181,7 +186,7 @@ pub async fn sign(
     let key = auth::authenticate(headers, pool)
         .await
         .map_err(|e| Denied::new(e.status().as_u16(), e.code))?;
-    authorized_sign(pool, key, target, kind, id).await
+    authorized_sign(pool, key, target, kind, id, None).await
 }
 pub(super) async fn authorized_sign(
     pool: &PgPool,
@@ -189,6 +194,7 @@ pub(super) async fn authorized_sign(
     target: Target,
     kind: Kind,
     id: Uuid,
+    lease: Option<&ReceiverLease<'_>>,
 ) -> Result<Signed> {
     let _slot = SLOTS.acquire().await.unwrap();
     let mut tx = pool.begin().await?;
@@ -212,20 +218,30 @@ pub(super) async fn authorized_sign(
         id,
         kind,
     };
+    if let Some(lease) = lease {
+        lease.lock(&mut tx, doc, key.id).await?;
+    }
     doc.lock(&mut tx).await?;
+    delivery::permit::document(&mut tx,id,key.id,doc.mr()).await?;
     let status = doc.preparation_status(&mut tx, true).await?;
+    let mut files = if lease.is_some() { Publication::staged() } else { Publication::default() };
     if let Some(stored) = doc.existing(&mut tx).await? {
+        delivery::permit::signature(&mut tx,id,&stored,false).await?;
         doc.promote_verified_credit(&mut tx, status).await?;
-        tx.commit().await?;
+        if let Some(lease) = lease {
+            lease.advance(tx, &mut files, &stored.digest).await?;
+        } else {
+            tx.commit().await?;
+        }
         return Ok(stored);
     }
-    let mut files = Publication::default();
     let result = doc
-        .generate(&mut tx, allowed, &mut event, &mut files, status)
+        .generate(&mut tx, allowed, &mut event, &mut files, status, lease)
         .await;
     match result {
         Ok(data) => {
             access::authorize(&mut tx, &key, target, op, &mut event).await?;
+            delivery::permit::signature(&mut tx,id,&data,true).await?;
             audit(
                 &mut tx,
                 doc.tenant,
@@ -236,6 +252,10 @@ pub(super) async fn authorized_sign(
                 "VERIFIED",
             )
             .await?;
+            if let Some(lease) = lease {
+                lease.advance(tx, &mut files, &data.digest).await?;
+                return Ok(data);
+            }
             let xid = files.seal(&mut tx).await?;
             if let Err(err) = tx.commit().await {
                 if let Ok(mut connection) = pool.acquire().await {
@@ -247,6 +267,7 @@ pub(super) async fn authorized_sign(
         }
         Err(err) => {
             tx.rollback().await?;
+            if err.code == "PREPARATION_LEASE_LOST" { return Err(err); }
             let mut db = pool.acquire().await?;
             audit(
                 &mut db,
@@ -271,6 +292,7 @@ impl Document {
         event: &mut Event,
         files: &mut Publication,
         status: &'static str,
+        lease: Option<&ReceiverLease<'_>>,
     ) -> Result<Signed> {
         let company = identity(db, self.tenant, self.target).await?;
         let (certificate,fp):(Uuid,String)=sqlx::query_as("SELECT id,coalesce(fingerprint_sha256,'') FROM fiscal_signing_certificates
@@ -302,6 +324,9 @@ impl Document {
         .await?;
         if !valid {
             return Err(Denied::new(422, "CERTIFICATE_EXPIRED"));
+        }
+        if let Some(lease) = lease {
+            lease.check(db).await?;
         }
         let unsigned = match prior {
             Some(previous) => previous,

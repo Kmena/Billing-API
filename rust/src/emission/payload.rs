@@ -333,8 +333,56 @@ fn tax(line: &Value, base: i128, snapshot: bool) -> Result<i128> {
 }
 
 pub fn totals(body: &Value, invoice: bool) -> Result<Value> {
+    sale_totals(body,invoice,false)
+}
+// Structural checks precede lookup. Business rules and selection of the
+// current default apply only when there is no committed command.
+pub(super) fn ticket_shape(body: &Value) -> Result<()> {
+    fields(body)?;
+    if let Some(point) = body.get("issuancePoint") {
+        point_codes(point)?;
+    }
+    if !body["receiver"].is_null() {
+        let r = &body["receiver"];
+        only(r,&["name","identificationType","identificationNumber","email"])?;
+        for key in ["name","identificationType","identificationNumber"] {
+            text(r,key)?;
+        }
+        if !r["email"].is_null() { text(r, "email")?; }
+    }
+    text(body, "currency")?;
+    text(body, "saleCondition")?;
+    if !body["paymentMethod"].is_null() { text(body, "paymentMethod")?; }
+    if !body["exchangeRate"].is_null() { units(&body["exchangeRate"])?; }
+    require(body["creditTermDays"].is_null() || body["creditTermDays"].is_u64(), "INVALID_FISCAL_FIELDS")?;
+    for line in body["lines"].as_array().filter(|l| !l.is_empty())
+        .ok_or_else(|| bad("FISCAL_DOCUMENT_LINES_REQUIRED"))? {
+        require(line["lineNumber"].as_u64().is_some_and(|v| v > 0), "INVALID_LINE_NUMBER")?;
+        require(digits(text(line,"cabysCode")?,13), "INVALID_CABYS_CODE")?;
+        for field in ["description","unitMeasure","taxCode","taxRateCode"] {
+            text(line,field)?;
+        }
+        for field in ["quantity","unitPrice","taxAmount","taxRate"] {
+            units(&line[field])?;
+        }
+        if let Some(amount) = line.get("discountAmount") { units(amount)?; }
+        for field in ["discountCode","discountNature","discountOther","transactionType"] {
+            if !line[field].is_null() { text(line,field)?; }
+        }
+    }
+    Ok(())
+}
+
+pub fn ticket_totals(body: &Value) -> Result<Value> {
+    sale_totals(body,false,true)
+}
+fn sale_totals(body:&Value,invoice:bool,ticket:bool) -> Result<Value> {
     only(body, &FIELDS)?;
     let receiver = &body["receiver"];
+    if !ticket || !receiver.is_null() {
+    if ticket {
+        only(receiver,&["name","identificationType","identificationNumber","email"])?;
+    }
     text(receiver, "name")?;
     if invoice {
         text(receiver, "email")?;
@@ -354,6 +402,7 @@ pub fn totals(body: &Value, invoice: bool) -> Result<Value> {
         id.len() <= 12 && digits(id, id.len()),
         "INVALID_RECEIVER_IDENTIFICATION_NUMBER",
     )?;
+    }
     require(
         matches!(text(body, "currency")?, "CRC" | "USD"),
         "INVALID_CURRENCY",
@@ -472,6 +521,37 @@ pub(super) fn calculate(lines: &Value, invoice: bool, snapshot: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ticket_dto_retains_structurally_valid_point_for_identity_comparison() {
+        let tenant = Uuid::new_v4();
+        let target = Target { company: Uuid::new_v4(), environment: Environment::Sandbox };
+        let mut body = json!({"currency":"CRC","saleCondition":"02","creditTermDays":30,
+            "lines":[{"lineNumber":1,"cabysCode":"9511000000100","description":"Cuota",
+              "unitMeasure":"Sp","quantity":"1","unitPrice":"113","taxAmount":"0",
+              "taxCode":"01","taxRateCode":"10","taxRate":"0"}]});
+        ticket_shape(&body).unwrap();
+        ticket_totals(&body).unwrap();
+        let hash = request_for(tenant,target,"TICKET",&body);
+        let evidence_hash = evidence(&body).unwrap();
+        assert_ne!(hash,request_for(tenant,target,"INVOICE",&body));
+        for point in [Value::Null,json!({}),json!({"branchCode":1,"terminalCode":"00006"}),
+            json!({"branchCode":"001","terminalCode":"0006"}),
+            json!({"branchCode":"001","terminalCode":"00006","default":true})] {
+            body["issuancePoint"] = point;
+            assert_eq!(ticket_shape(&body).unwrap_err().status,400);
+        }
+        for terminal in ["00006","00007"] {
+            body["issuancePoint"] = json!({"branchCode":"001","terminalCode":terminal});
+            ticket_shape(&body).unwrap();
+            assert_ne!(hash,request_for(tenant,target,"TICKET",&body));
+            assert_eq!(evidence_hash,evidence(&body).unwrap());
+        }
+        body.as_object_mut().unwrap().remove("issuancePoint");
+        assert_eq!(hash,request_for(tenant,target,"TICKET",&body));
+        body["lines"][0]["quantity"] = json!(1);
+        assert_eq!(ticket_shape(&body).unwrap_err().status,400);
+    }
+
     #[test]
     fn decimal_strings_only() {
         for invalid in [

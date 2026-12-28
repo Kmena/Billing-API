@@ -123,8 +123,8 @@ async fn document(
 async fn main() -> Result<(), &'static str> {
     let url = env::var("DATABASE_URL").map_err(|_| "Missing DATABASE_URL")?;
     let writable = env::var("BILLING_PROCESS").as_deref() == Ok("api");
-    if writable && !billing_read::emission::delivery::simulation() {
-        return Err("Isolated simulator required");
+    if writable && !billing_read::emission::delivery::enabled() {
+        return Err("Explicit fiscal transport required");
     }
     let pool = PgPoolOptions::new()
         .max_connections(8)

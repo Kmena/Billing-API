@@ -1,0 +1,257 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "RF-01 W2 · TE y conciliación interna de MR en LAB",
+    "version": "1.0.0",
+    "description": "Solo TEST y SANDBOX en simulador TLS aislado. Una solicitud por invocación, sin redirecciones ni reintentos. El cliente conserva el contenido fiscal íntegro."
+  },
+  "servers": [{"url":"http://cl01-proxy:8080"},{"url":"http://billing-api:3000"}],
+  "security": [{"ApiKey":[]}],
+  "paths": {
+    "/api/v1/companies/{companyId}/fiscal-documents/SANDBOX/tickets": {
+      "post": {
+        "operationId": "createTicket",
+        "description": "No indicar issuancePoint. Para clave nueva, 400 SANDBOX_ISSUANCE_POINT_INVALID si se indica, 400 FISCAL_ISSUANCE_POINT_REQUIRED si falta el predeterminado autorizado. DTO inválido da 400 antes de comparar. Cambio válido de una orden comprometida da 409 incluso al añadir el punto.",
+        "x-scopes": ["tickets:write"],
+        "parameters": [
+          {"name":"companyId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
+          {"name":"X-Correlation-Id","in":"header","required":false,"schema":{"type":"string","format":"uuid"}},
+          {"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string","pattern":"^sim-te-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"}}
+        ],
+        "responses": {
+          "201": {"description":"Operación autorizada","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TicketReply"}}}},
+          "400": {"description":"Solicitud inválida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "401": {"description":"Identidad no válida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "403": {"description":"Permiso, entorno o empresa denegados","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "404": {"description":"No encontrado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "409": {"description":"Conflicto de identidad o de estado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "422": {"description":"No preparado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "503": {"description":"Servicio no disponible","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+        },
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Ticket"}}}}
+      }
+    },
+    "/api/v1/tickets": {
+      "post": {
+        "operationId": "createTicketShort",
+        "description": "Mismos códigos y orden que createTicket. Se exige companyId y environment. Se rechaza el punto explícito que el alias anterior ignoraba. No retirarlo automáticamente.",
+        "x-scopes": ["tickets:write"],
+        "parameters": [
+          {"name":"X-Correlation-Id","in":"header","required":false,"schema":{"type":"string","format":"uuid"}},
+          {"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string","pattern":"^sim-te-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"}}
+        ],
+        "responses": {
+          "201": {"description":"Operación autorizada","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TicketReply"}}}},
+          "400": {"description":"Solicitud inválida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "401": {"description":"Identidad no válida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "403": {"description":"Permiso, entorno o empresa denegados","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "404": {"description":"No encontrado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "409": {"description":"Conflicto de identidad o de estado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "422": {"description":"No preparado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "503": {"description":"Servicio no disponible","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+        },
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/TicketAlias"}}}}
+      }
+    },
+    "/api/v1/companies/{companyId}/fiscal-documents/SANDBOX/identity-by-idempotency": {
+      "get": {
+        "operationId": "ticketIdentity",
+        "description": "Consulta autorizada del TE por reserva y huella original.",
+        "x-scopes": ["tickets:read"],
+        "parameters": [
+          {"name":"companyId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
+          {"name":"X-Correlation-Id","in":"header","required":false,"schema":{"type":"string","format":"uuid"}},
+          {"name":"operation","in":"query","required":true,"schema":{"type":"string","enum":["fiscal-document.create.ticket"]}},
+          {"name":"idempotencyKey","in":"query","required":true,"schema":{"type":"string","minLength":1}},
+          {"name":"requestHash","in":"query","required":true,"schema":{"type":"string","pattern":"^[a-fA-F0-9]{64}$"}}
+        ],
+        "responses": {
+          "200": {"description":"Operación autorizada","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Identity"}}}},
+          "400": {"description":"Solicitud inválida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "401": {"description":"Identidad no válida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "403": {"description":"Permiso, entorno o empresa denegados","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "404": {"description":"No encontrado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "409": {"description":"Conflicto de identidad o de estado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "422": {"description":"No preparado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "503": {"description":"Servicio no disponible","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/v1/companies/{companyId}/fiscal-documents/SANDBOX/identity-by-fiscal-evidence": {
+      "post": {
+        "operationId": "ticketEvidence",
+        "description": "Consulta del TE por reserva y equivalencia fiscal v1, sin crear ni encolar.",
+        "x-scopes": ["tickets:read"],
+        "parameters": [
+          {"name":"companyId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
+          {"name":"X-Correlation-Id","in":"header","required":false,"schema":{"type":"string","format":"uuid"}}
+        ],
+        "responses": {
+          "200": {"description":"Operación autorizada","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Identity"}}}},
+          "400": {"description":"Solicitud inválida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "401": {"description":"Identidad no válida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "403": {"description":"Permiso, entorno o empresa denegados","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "404": {"description":"No encontrado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "409": {"description":"Conflicto de identidad o de estado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "422": {"description":"No preparado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "503": {"description":"Servicio no disponible","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+        },
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Evidence"}}}}
+      }
+    },
+    "/api/v1/companies/{companyId}/fiscal-documents/SANDBOX/receiver-messages/{operationId}/submission/reconcile": {
+      "post": {
+        "operationId": "reconcileMessage",
+        "description": "Contrato interno LAB. Exige ambos permisos. Sin cuerpo. Trabajo activo conserva cursor y espera. En revisión manual exige motivo, faltante o no válido da 400 REVIEW_REASON_REQUIRED. Terminal o recuperación insegura da 409. Las denegaciones usan error.code y error.correlationId. No crea una decisión comercial ni autoriza correcciones.",
+        "x-scopes": ["receiver-messages:write","receiver-messages:read"],
+        "parameters": [
+          {"name":"companyId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
+          {"name":"operationId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
+          {"name":"X-Correlation-Id","in":"header","required":false,"schema":{"type":"string","format":"uuid"}},
+          {"name":"X-Review-Reason","in":"header","required":false,"schema":{"type":"string","enum":["PROVIDER_RECOVERED","VERIFY_RECEIPT","CREDENTIALS_RESTORED"]}}
+        ],
+        "responses": {
+          "202": {"description":"Operación autorizada","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Message"}}}},
+          "400": {"description":"Solicitud inválida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "401": {"description":"Identidad no válida","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "403": {"description":"Permiso, entorno o empresa denegados","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "404": {"description":"No encontrado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "409": {"description":"Conflicto de identidad o de estado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "422": {"description":"No preparado","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "503": {"description":"Servicio no disponible","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"ApiKey":{"type":"apiKey","in":"header","name":"X-API-Key"}},
+    "schemas": {
+      "Receiver": {
+        "type": "object",
+        "properties": {"name":{"type":"string","minLength":1},"identificationNumber":{"type":"string","minLength":1},"identificationType":{"type":"string","minLength":1},"email":{"type":"string","minLength":1}},
+        "required": ["name","identificationNumber","identificationType"],
+        "additionalProperties": false,
+        "nullable": true
+      },
+      "Line": {
+        "type": "object",
+        "properties": {
+          "lineNumber": {"type":"integer","minimum":1},
+          "cabysCode": {"type":"string","pattern":"^[0-9]{13}$"},
+          "description": {"type":"string","minLength":1},
+          "unitMeasure": {"type":"string","minLength":1},
+          "quantity": {"type":"string","pattern":"^[0-9]+(?:\\.[0-9]{1,5})?$"},
+          "unitPrice": {"type":"string","pattern":"^[0-9]+(?:\\.[0-9]{1,5})?$"},
+          "taxAmount": {"type":"string","pattern":"^[0-9]+(?:\\.[0-9]{1,5})?$"},
+          "taxCode": {"type":"string","minLength":1},
+          "taxRateCode": {"type":"string","minLength":1},
+          "taxRate": {"type":"string","pattern":"^[0-9]+(?:\\.[0-9]{1,5})?$"},
+          "discountAmount": {"type":"string","pattern":"^[0-9]+(?:\\.[0-9]{1,5})?$"},
+          "discountCode": {"type":"string","minLength":1},
+          "discountNature": {"type":"string","minLength":1},
+          "discountOther": {"type":"string","minLength":1}
+        },
+        "required": ["lineNumber","cabysCode","description","unitMeasure","quantity","unitPrice","taxAmount","taxCode","taxRateCode","taxRate"],
+        "additionalProperties": false
+      },
+      "Ticket": {
+        "type": "object",
+        "properties": {
+          "receiver": {"$ref":"#/components/schemas/Receiver"},
+          "currency": {"type":"string","enum":["CRC","USD"]},
+          "paymentMethod": {"type":"string","minLength":1},
+          "saleCondition": {"type":"string","minLength":1},
+          "creditTermDays": {"type":"integer","minimum":1,"maximum":99999},
+          "exchangeRate": {"type":"string","pattern":"^[0-9]+(?:\\.[0-9]{1,5})?$"},
+          "lines": {"type":"array","items":{"$ref":"#/components/schemas/Line"},"minItems":1}
+        },
+        "required": ["currency","saleCondition","lines"],
+        "additionalProperties": false
+      },
+      "TicketAlias": {
+        "type": "object",
+        "properties": {
+          "companyId": {"type":"string","format":"uuid"},
+          "environment": {"type":"string","enum":["SANDBOX"]},
+          "receiver": {"$ref":"#/components/schemas/Receiver"},
+          "currency": {"type":"string","enum":["CRC","USD"]},
+          "paymentMethod": {"type":"string","minLength":1},
+          "saleCondition": {"type":"string","minLength":1},
+          "creditTermDays": {"type":"integer","minimum":1,"maximum":99999},
+          "exchangeRate": {"type":"string","pattern":"^[0-9]+(?:\\.[0-9]{1,5})?$"},
+          "lines": {"type":"array","items":{"$ref":"#/components/schemas/Line"},"minItems":1}
+        },
+        "required": ["companyId","environment","currency","saleCondition","lines"],
+        "additionalProperties": false
+      },
+      "TicketReply": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","format":"uuid"},
+          "companyId": {"type":"string","format":"uuid"},
+          "environment": {"type":"string","enum":["SANDBOX"]},
+          "type": {"type":"string","enum":["TICKET"]},
+          "clave": {"type":"string","minLength":1},
+          "consecutive": {"type":"string","pattern":"^[0-9]{8}04[0-9]{10}$"},
+          "requestHash": {"type":"string","pattern":"^[a-fA-F0-9]{64}$"},
+          "status": {"type":"string","minLength":1},
+          "issuancePointId": {"type":"string","format":"uuid"},
+          "branchCode": {"type":"string","minLength":1},
+          "terminalCode": {"type":"string","minLength":1},
+          "totals": {"type":"object"}
+        },
+        "required": ["id","companyId","environment","type","clave","consecutive","requestHash","status","issuancePointId","branchCode","terminalCode","totals"],
+        "additionalProperties": true
+      },
+      "Evidence": {
+        "type": "object",
+        "properties": {
+          "operation": {"type":"string","enum":["fiscal-document.create.ticket"]},
+          "idempotencyKey": {"type":"string","minLength":1},
+          "equivalenceContractVersion": {"type":"string","enum":["fiscal-payload-equivalence.v1"]},
+          "fiscalPayload": {"$ref":"#/components/schemas/Ticket"}
+        },
+        "required": ["operation","idempotencyKey","equivalenceContractVersion","fiscalPayload"],
+        "additionalProperties": false
+      },
+      "Identity": {
+        "type": "object",
+        "properties": {
+          "fiscalDocumentId": {"type":"string","format":"uuid"},
+          "companyId": {"type":"string","format":"uuid"},
+          "environment": {"type":"string","enum":["SANDBOX"]},
+          "documentType": {"type":"string","enum":["TICKET"]},
+          "operation": {"type":"string","enum":["fiscal-document.create.ticket"]},
+          "clave": {"type":"string","minLength":1},
+          "consecutive": {"type":"string","minLength":1},
+          "status": {"type":"string","minLength":1},
+          "reservationStatus": {"type":"string","enum":["COMPLETED"]}
+        },
+        "required": ["fiscalDocumentId","companyId","environment","documentType","operation","clave","consecutive","status","reservationStatus"],
+        "additionalProperties": true
+      },
+      "Message": {
+        "type": "object",
+        "properties": {
+          "operationId": {"type":"string","format":"uuid"},
+          "invoiceKey": {"type":"string","minLength":1},
+          "receiverSequence": {"type":"string","minLength":1},
+          "decision": {"type":"string","enum":["ACCEPT","PARTIAL","REJECT"]},
+          "deliveryStatus": {"type":"string","minLength":1},
+          "haciendaStatus": {"type":"string","minLength":1},
+          "artifacts": {"type":"array","items":{"type":"string","minLength":1}}
+        },
+        "required": ["operationId","invoiceKey","receiverSequence","decision","deliveryStatus","haciendaStatus","artifacts"],
+        "additionalProperties": true
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {"type":"object","properties":{"code":{"type":"string","minLength":1},"correlationId":{"type":"string","format":"uuid"}},"required":["code","correlationId"],"additionalProperties":true}
+        },
+        "required": ["error"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
