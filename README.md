@@ -1,5 +1,16 @@
 # Billing — Facturación Electrónica Costa Rica
 
+## Billing Rust RF-01 · Punto funcional STAG R2
+
+La rama `qubix/billing-rf01` contiene el conector Rust y la referencia histórica. Para el motor Rust, empezar por estas guías.
+
+- [Arquitectura, puertos, Nginx, PostgreSQL, firma y worker](docs/RF01-ARQUITECTURA.md)
+- [Integración de una aplicación mediante la API v1](docs/RF01-INTEGRACION.md)
+
+La etiqueta `rf01-stag-r2` fija el corte probado en SANDBOX. Las instrucciones de NestJS que siguen corresponden al sistema de referencia.
+
+## Sistema histórico
+
 A multi-tenant SaaS billing platform for Costa Rica electronic invoicing (comprobantes electrónicos). Built with NestJS, TypeScript, Hexagonal Architecture and PostgreSQL.
 
 ## Architecture

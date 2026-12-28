@@ -1,5 +1,7 @@
 # CL02 · Alcance actual de RF-01
 
+**Punto funcional STAG R2** · [Arquitectura y operación](../docs/RF01-ARQUITECTURA.md) · [Guía de integración API v1](../docs/RF01-INTEGRACION.md)
+
 El perfil nativo de Billing procesa FE, NC total o parcial y ND sobre FE, TE con o sin receptor y MR 05, 06 o 07. Las notas sobre TE siguen bloqueadas antes de reservar numeración. El perfil de laboratorio utiliza simuladores. Ninguna compilación, prueba, clave M2M o configuración equivale a autorización fiscal. No existe ruta de producción en este conector.
 
 La orden en SANDBOX requiere permiso expreso del operador, restringido por inquilino, empresa, actor, origen, operación, familia, variante, identidad idempotente, huella de contenido, importe y ventana temporal. Una repetición exige la misma identidad y contenido. El documento y el firmado se cotejan con evidencia transaccional antes de proseguir. Tras una reserva de POST, renovar una ventana vencida solo permite consulta con un permiso expreso de consulta, con inicio posterior o igual al vencimiento y el mismo expediente. Se conserva la reserva original, también ante incertidumbre.
