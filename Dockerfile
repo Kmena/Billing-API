@@ -18,6 +18,7 @@ RUN /usr/bin/python3 -I -c "import xmlsec, cryptography, lxml, xmlschema, elemen
     done
 WORKDIR /src
 COPY rust/ ./
+RUN /usr/bin/python3 -IB tests/cl03_xsd.py
 RUN cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" \
     && cargo test --offline --locked --lib --no-run \
     && cargo test --offline --locked --lib --features lab --no-run

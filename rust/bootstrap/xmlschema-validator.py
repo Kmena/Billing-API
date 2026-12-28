@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline XML Schema 1.1 validator for pinned Hacienda schemas.
 
-This helper is an infrastructure detail invoked by Xsd11ValidatorAdapter.
+Billing Rust invokes this helper with the packaged v4.4 schemas.
 Only local paths or XML on stdin are accepted. Output is bounded JSON.
 """
 
@@ -11,8 +11,12 @@ import hashlib
 import json
 import sys
 from decimal import Decimal, ROUND_HALF_UP
+from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import unquote, urlparse
+from xml.etree.ElementTree import ParseError
 
 try:
     import xmlschema
@@ -25,7 +29,14 @@ else:
 MAX_MESSAGE_LENGTH = 300
 MAX_ERRORS = 20
 FIVE_PLACES = Decimal("0.00001")
-SIGNATURE = "{http://www.w3.org/2000/09/xmldsig#}Signature"
+DS = "http://www.w3.org/2000/09/xmldsig#"
+SIGNATURE = "{" + DS + "}Signature"
+DS_FILE = "xmldsig-core-schema.xsd"
+# Pin the trust anchor outside the manifest. Only its line endings are normalized.
+MANIFEST_SHA = "e41a82b463ff184298a74d773136b3709feb6cbaed0d76168c65139035fea1b0"
+DS_ORIGINAL = "d102ad3df7664c307e0c2c776ba4a90513b1969974d8a940bae1a77f9f21e15d"
+DS_LOCAL = "60ca42bebd2ace722f54ced9928b63cbf2b08405c66d91163716fc4ae55ef566"
+PROFILES = {"INVOICE", "TICKET", "CREDIT_NOTE", "DEBIT_NOTE", "RECEIVER_MESSAGE"}
 
 
 def sanitize(message: str) -> str:
@@ -85,13 +96,67 @@ def assert_engine_available() -> None:
     )
 
 
+def checked(data: bytes, digest: str) -> bytes:
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("schema digest")
+    return data
+
+
+def local_dsig(original: bytes) -> bytes:
+    """Transform only the byte-pinned W3C asset. Never parse an arbitrary DTD."""
+    from lxml import etree
+
+    checked(original, DS_ORIGINAL)
+    start = original.index(b"<!DOCTYPE schema\n")
+    end = original.index(b"]>", start) + 2
+    derived = checked(original[:start] + original[end:], DS_LOCAL)
+
+    def root(data):
+        parser = etree.XMLParser(load_dtd=False, resolve_entities=False, no_network=True)
+        return etree.tostring(etree.fromstring(data, parser), method="c14n")
+
+    if root(original) != root(derived):
+        raise ValueError("XMLDSig root changed")
+    return derived
+
+
+def verify_loaded(schema, expected: Path, digest: str) -> None:
+    url = urlparse(schema.url)
+    if (url.scheme != "file" or url.netloc or url.query or url.fragment
+            or Path(unquote(url.path)) != expected or expected.resolve(strict=True) != expected):
+        raise ValueError("unexpected schema location")
+    checked(expected.read_bytes(), digest)
+
+
 def compile_schema(schema_path: Path):
-    assert_engine_available()
-    return xmlschema.XMLSchema11(str(schema_path), allow="local", defuse="always")
+    """Compile a private snapshot of the two approved inputs, with no fallback."""
+    folder = schema_path.parent
+    if folder.parts[-2:] != ("xml-schemas", "v4.4"):
+        raise ValueError("unexpected profile")
+    raw = (folder / "manifest.json").read_bytes().replace(b"\r\n", b"\n")
+    assets = json.loads(checked(raw, MANIFEST_SHA))["assets"]
+    primary = next(a for a in assets if a["documentType"] in PROFILES and a["fileName"] == schema_path.name)
+    source = checked(schema_path.read_bytes(), primary["sha256"])
+    dsig = local_dsig((folder.parent.parent / DS_FILE).read_bytes())
+    with TemporaryDirectory(prefix="billing-xsd-") as temp:
+        base = Path(temp).resolve()
+        main = base / "xml-schemas" / "v4.4" / schema_path.name
+        main.parent.mkdir(parents=True)
+        main.write_bytes(source)
+        imported = base / DS_FILE
+        imported.write_bytes(dsig)
+        schema = xmlschema.XMLSchema11(str(main), allow="local", defuse="always", use_fallback=False)
+        verify_loaded(schema, main, primary["sha256"])
+        signature, = schema.maps.namespaces[DS]
+        verify_loaded(signature, imported, DS_LOCAL)
+        if (schema.target_namespace != primary["targetNamespace"] or schema.includes
+                or list(schema.imports.values()) != [signature] or signature.imports or signature.includes):
+            raise ValueError("unexpected schema dependencies")
+        return schema
 
 
 def compile_command(schema_path: Path) -> None:
-    compile_schema(schema_path)
+    pinned_schema(schema_path)
     emit({"valid": True, "engine": engine_metadata(), "errors": []}, 0)
 
 
@@ -150,16 +215,8 @@ def fiscal_amount_errors(root) -> list[dict[str, str]]:
 
 
 def pinned_schema(schema_path: Path):
-    """Rust runner keeps the official relative ds:import and pinned manifest."""
+    assert_engine_available()
     try:
-        folder = schema_path.parent
-        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-        pins = {item["documentType"]: item for item in manifest["assets"]}
-        primary = next(item for item in pins.values() if item["fileName"] == schema_path.name)
-        for path, asset in ((schema_path, primary),
-                            (folder.parent.parent / "xmldsig-core-schema.xsd", pins["XMLDSIG_SCHEMA"])):
-            if hashlib.sha256(path.read_bytes()).hexdigest() != asset["sha256"]:
-                raise ValueError("schema digest")
         return compile_schema(schema_path)
     except Exception:
         emit({"valid": False, "engine": engine_metadata(), "errors": [{
@@ -191,9 +248,20 @@ def missing_final_signature(error, schema, root) -> bool:
 
 
 def validate_command(schema_path: Path, xml_path: Path | None, unsigned_structure: bool = False) -> None:
-    schema = compile_schema(schema_path) if xml_path else pinned_schema(schema_path)
-    source = str(xml_path) if xml_path else sys.stdin.buffer
-    xml_resource = xmlschema.XMLResource(source, allow="local", defuse="always")
+    schema = pinned_schema(schema_path)
+    # BytesIO prevents file contents from being interpreted as a path or URL.
+    data = xml_path.read_bytes() if xml_path else sys.stdin.buffer.read()
+    data.decode("utf-8")
+    if b"\x00" in data or b"<!DOCTYPE" in data:
+        raise ValueError("unsupported document")
+    xml_resource = xmlschema.XMLResource(BytesIO(data), allow="local", defuse="always")
+    if xml_resource.root.tag != "{" + schema.target_namespace + "}" + schema_path.stem:
+        raise ValueError("unexpected root")
+    for node in xml_resource.root.iter():
+        if (node.tag.startswith("{http://www.w3.org/2001/XInclude}")
+                or "{http://www.w3.org/2001/XMLSchema-instance}schemaLocation" in node.attrib
+                or "{http://www.w3.org/2001/XMLSchema-instance}noNamespaceSchemaLocation" in node.attrib):
+            raise ValueError("external XML dependency")
     if unsigned_structure and any(
         element.tag == SIGNATURE
         for element in xml_resource.root.iter()
@@ -204,7 +272,7 @@ def validate_command(schema_path: Path, xml_path: Path | None, unsigned_structur
         }]}, 1)
     errors = []
     signature_errors = 0
-    for error in schema.iter_errors(xml_resource):
+    for error in schema.iter_errors(xml_resource, use_location_hints=False):
         reason = getattr(error, "reason", None) or str(error)
         if unsigned_structure and missing_final_signature(error, schema, xml_resource.root):
             signature_errors += 1
@@ -266,7 +334,8 @@ def main() -> None:
             xml_path = None if sys.argv[3] == "-" else assert_local_file(sys.argv[3], "xml")
             validate_command(schema_path, xml_path, command == "validate-unsigned")
     except Exception as error:
-        if xmlschema is not None and isinstance(error, xmlschema.XMLSchemaException):
+        if isinstance(error, (ValueError, ParseError)) or (
+                xmlschema is not None and isinstance(error, xmlschema.XMLSchemaException)):
             emit(
                 {
                     "valid": False,
@@ -274,7 +343,7 @@ def main() -> None:
                     "errors": [
                         {
                             "code": "FISCAL_XML_VALIDATION_FAILED",
-                            "message": sanitize(str(error)),
+                            "message": "Invalid fiscal XML document.",
                         }
                     ],
                 },
@@ -291,7 +360,7 @@ def main() -> None:
                     }
                 ],
             },
-            1,
+            2,
         )
 
 
