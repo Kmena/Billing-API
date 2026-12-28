@@ -6,28 +6,31 @@
       "documentType": "INVOICE",
       "officialDocument": "FacturaElectronica",
       "fileName": "FacturaElectronica.xsd",
-      "sourceUrl": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/FacturaElectronica.xsd",
+      "sourceUrl": "https://www.hacienda.go.cr/docs/FacturaElectronica_V4.4.xsd",
       "targetNamespace": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/facturaElectronica",
-      "fileSizeBytes": 118624,
-      "sha256": "d384afef665573606f6499b2182d6070850ada8c93bc40fa7f0f3901a25b9cc8"
+      "fileSizeBytes": 119689,
+      "sha256": "926ba81325bc21102755bd8e4e570a63caaca086e680a877c3a6d15d6ee8a62f",
+      "retrievalDate": "2026-12-27"
     },
     {
       "documentType": "DEBIT_NOTE",
       "officialDocument": "NotaDebitoElectronica",
       "fileName": "NotaDebitoElectronica.xsd",
-      "sourceUrl": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/NotaDebitoElectronica.xsd",
+      "sourceUrl": "https://www.hacienda.go.cr/docs/NotaDebitoElectronica_V4.4.xsd",
       "targetNamespace": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/notaDebitoElectronica",
-      "fileSizeBytes": 118992,
-      "sha256": "879b782ce33e91bdca3b7d2dc33642b51dc6b45bc8a15a85c0ee22cc594cee4a"
+      "fileSizeBytes": 123029,
+      "sha256": "3709389ccc434fb1ef4571079b1a628654fa04f07c1f3f1044b2416ba12eb7ff",
+      "retrievalDate": "2026-12-27"
     },
     {
       "documentType": "CREDIT_NOTE",
       "officialDocument": "NotaCreditoElectronica",
       "fileName": "NotaCreditoElectronica.xsd",
-      "sourceUrl": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/NotaCreditoElectronica.xsd",
+      "sourceUrl": "https://www.hacienda.go.cr/docs/NotaCreditoElectronica_V4.4.xsd",
       "targetNamespace": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/notaCreditoElectronica",
-      "fileSizeBytes": 118974,
-      "sha256": "a86a86d2f3ad85d050b85b09fd6b8d450beed76f6dcdbe60e0dfe259b3f97ef7"
+      "fileSizeBytes": 123011,
+      "sha256": "b7ed3347c5599e78e5683d9ae83842695ab9497e173df9cd3be8d77c0851f556",
+      "retrievalDate": "2026-12-27"
     },
     {
       "documentType": "RECEIVER_MESSAGE",
@@ -43,10 +46,11 @@
       "documentType": "TICKET",
       "officialDocument": "TiqueteElectronico",
       "fileName": "TiqueteElectronico.xsd",
-      "sourceUrl": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/TiqueteElectronico.xsd",
+      "sourceUrl": "https://www.hacienda.go.cr/docs/TiqueteElectronico_V4.4.xsd",
       "targetNamespace": "https://cdn.comprobanteselectronicos.go.cr/xml-schemas/v4.4/tiqueteElectronico",
-      "fileSizeBytes": 114029,
-      "sha256": "aaa273b368997d47214c92455c22b851cb5ab6ef105dc571233268c1ef5fd6c7"
+      "fileSizeBytes": 117940,
+      "sha256": "d7783baf818f316596d0b58b17481be689595982a248d98102d707f72967ae6e",
+      "retrievalDate": "2026-12-27"
     },
     {
       "documentType": "XMLDSIG_SCHEMA",
@@ -68,7 +72,8 @@
   ],
   "runtimeNetworkDependency": false,
   "notes": [
-    "The lowercase namespace URLs returned HTTP 403 in this environment; official downloadable XSD file paths with .xsd returned HTTP 200 and were pinned locally.",
+    "FE, TE, NC and ND use the OVi v4.4 files. The original CDN target namespaces and the relative XMLDSig import are unchanged.",
+    "Sales profile source: https://www.hacienda.go.cr/docs/ActualizacionAnexosyEstructurasVersion4.4CEv2.pdf (p. 2). Each asset retrievalDate overrides the original package date.",
     "Do not use placeholder URLXXXXV4.4 as the signature policy identifier. Use the official policy document URL recorded here."
   ]
 }

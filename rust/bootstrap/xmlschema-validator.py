@@ -33,7 +33,7 @@ DS = "http://www.w3.org/2000/09/xmldsig#"
 SIGNATURE = "{" + DS + "}Signature"
 DS_FILE = "xmldsig-core-schema.xsd"
 # Pin the trust anchor outside the manifest. Only its line endings are normalized.
-MANIFEST_SHA = "e41a82b463ff184298a74d773136b3709feb6cbaed0d76168c65139035fea1b0"
+MANIFEST_SHA = "b82926bd8dfeaca48812329a4e0ced52df52918bac1da8e0de093dc63abc89ef"
 DS_ORIGINAL = "d102ad3df7664c307e0c2c776ba4a90513b1969974d8a940bae1a77f9f21e15d"
 DS_LOCAL = "60ca42bebd2ace722f54ced9928b63cbf2b08405c66d91163716fc4ae55ef566"
 PROFILES = {"INVOICE", "TICKET", "CREDIT_NOTE", "DEBIT_NOTE", "RECEIVER_MESSAGE"}

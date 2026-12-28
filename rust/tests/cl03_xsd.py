@@ -26,6 +26,36 @@ WITH_DS = MR.replace(b"</MensajeReceptor>", SIGNATURE + b"</MensajeReceptor>")
 CONFIG = "FISCAL_XML_VALIDATOR_CONFIGURATION_INVALID"
 INVALID = "FISCAL_XML_VALIDATION_FAILED"
 
+# Independent public archive fingerprints (OVi, previous CDN).
+SALES = {
+    "FacturaElectronica.xsd": (
+        "926ba81325bc21102755bd8e4e570a63caaca086e680a877c3a6d15d6ee8a62f",
+        "d384afef665573606f6499b2182d6070850ada8c93bc40fa7f0f3901a25b9cc8"),
+    "NotaCreditoElectronica.xsd": (
+        "b7ed3347c5599e78e5683d9ae83842695ab9497e173df9cd3be8d77c0851f556",
+        "a86a86d2f3ad85d050b85b09fd6b8d450beed76f6dcdbe60e0dfe259b3f97ef7"),
+    "NotaDebitoElectronica.xsd": (
+        "3709389ccc434fb1ef4571079b1a628654fa04f07c1f3f1044b2416ba12eb7ff",
+        "879b782ce33e91bdca3b7d2dc33642b51dc6b45bc8a15a85c0ee22cc594cee4a"),
+    "TiqueteElectronico.xsd": (
+        "d7783baf818f316596d0b58b17481be689595982a248d98102d707f72967ae6e",
+        "aaa273b368997d47214c92455c22b851cb5ab6ef105dc571233268c1ef5fd6c7"),
+}
+
+
+def prior_cdn(data):
+    # Restore only the previous catalog differences for this negative fixture.
+    data = data.replace(b"\r\n", b"\n").replace(b"[a-zA-Z0-9]{50,50}", rb"\d{50,50}")
+    data = data.replace(">Nota de crédito electrónica<".encode(), ">nota de crédito electrónica<".encode())
+    for name, first, last in ((b"TipoDocReferenciaType", b"19", b"20"),
+                              (b"CodigoReferenciaType", b"13", b"16")):
+        pos = data.index(b'<xs:simpleType name="' + name + b'"')
+        start = data.index(b'<xs:enumeration value="' + first + b'">', pos)
+        end = data.index(b'<xs:enumeration value="' + last + b'">', start)
+        end = data.index(b"</xs:enumeration>", end) + len(b"</xs:enumeration>")
+        data = data[:start].rstrip() + data[end:]
+    return data
+
 
 class OfflineSchema(unittest.TestCase):
     def setUp(self):
@@ -75,6 +105,20 @@ class OfflineSchema(unittest.TestCase):
                      MR.replace(b"<Mensaje>1", b"<Mensaje>4")):
             self.cli("validate-unsigned", data, code=1, error=INVALID)
         self.cli("validate", WITH_DS.replace(b"<DigestValue>AA==", b"<DigestValue>!"), code=1, error=INVALID)
+
+    def test_sales_profile_rejects_previous_cdn(self):
+        assets = {a["fileName"]: a for a in json.loads(self.manifest.read_bytes())["assets"]}
+        for name, (ovi, cdn) in SALES.items():
+            with self.subTest(schema=name):
+                schema = self.folder / name
+                current = schema.read_bytes()
+                self.assertEqual(hashlib.sha256(current).hexdigest(), ovi)
+                self.assertEqual(assets[name]["sha256"], ovi)
+                self.assertEqual(assets[name]["fileSizeBytes"], len(current))
+                previous = prior_cdn(current)
+                self.assertEqual(hashlib.sha256(previous).hexdigest(), cdn)
+                schema.write_bytes(previous)
+                self.cli("compile", schema=schema, code=2, error=CONFIG)
 
     def test_missing_dsig(self):
         self.ds.unlink()

@@ -43,10 +43,10 @@ fn resources() -> R<()> {
     // Digest the deployment itself. The packaged RF-01 profile is pinned,
     // independently of any alternative XSD profile under fiscal review.
     for (name,expected) in [
-        ("xml-schemas/v4.4/FacturaElectronica.xsd","d384afef665573606f6499b2182d6070850ada8c93bc40fa7f0f3901a25b9cc8"),
-        ("xml-schemas/v4.4/NotaCreditoElectronica.xsd","a86a86d2f3ad85d050b85b09fd6b8d450beed76f6dcdbe60e0dfe259b3f97ef7"),
-        ("xml-schemas/v4.4/NotaDebitoElectronica.xsd","879b782ce33e91bdca3b7d2dc33642b51dc6b45bc8a15a85c0ee22cc594cee4a"),
-        ("xml-schemas/v4.4/TiqueteElectronico.xsd","aaa273b368997d47214c92455c22b851cb5ab6ef105dc571233268c1ef5fd6c7"),
+        ("xml-schemas/v4.4/FacturaElectronica.xsd","926ba81325bc21102755bd8e4e570a63caaca086e680a877c3a6d15d6ee8a62f"),
+        ("xml-schemas/v4.4/NotaCreditoElectronica.xsd","b7ed3347c5599e78e5683d9ae83842695ab9497e173df9cd3be8d77c0851f556"),
+        ("xml-schemas/v4.4/NotaDebitoElectronica.xsd","3709389ccc434fb1ef4571079b1a628654fa04f07c1f3f1044b2416ba12eb7ff"),
+        ("xml-schemas/v4.4/TiqueteElectronico.xsd","d7783baf818f316596d0b58b17481be689595982a248d98102d707f72967ae6e"),
         ("xml-schemas/v4.4/MensajeReceptor.xsd","e1531d77795846bb49df14add8d39b4b8c67f0b898942f52dd671d9ad2b8a805"),
         ("xmldsig-core-schema.xsd","d102ad3df7664c307e0c2c776ba4a90513b1969974d8a940bae1a77f9f21e15d"),
         ("signature-policy-v4.4.pdf","0d6c629f5c5639e23c3ae5905dace1e158cb5806822c003de787a6ec3321d21f"),
