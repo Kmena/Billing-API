@@ -70,6 +70,7 @@ function isReady(status, body) {
 }
 
 async function withServer(kind, settings, run) {
+  assert(['rust', 'transport'].includes(kind));
   const network = runId();
   const transport = kind === 'transport';
   const config = transport ? 'transport.conf' : '../nginx.conf';
@@ -88,19 +89,14 @@ async function withServer(kind, settings, run) {
           'while [ ! -f /tmp/go ]; do sleep .01; done; exec /target/release/billing-read',
         ]
       : [
-          ...file('.', '/app/lab'),
-          ...file('../../scripts/qq01/reference.cjs', '/app/scripts/qq01/reference.cjs'),
-          ...file('state.md', '/.qubix/state.md'),
-          ...file('../../../graphify-out/manifest.json', '/graphify-out/manifest.json'),
+          ...file('transport.cjs', '/app/lab/transport.cjs'),
           '-e',
           'SETTINGS',
           'qx-billing-node:02',
           'sh',
           '-ec',
           'while [ ! -f /tmp/go ]; do sleep .01; done; ' +
-            (transport
-              ? 'node lab/transport.cjs || { test "$?" -eq 42 && exec node lab/transport.cjs; }'
-              : 'exec node lab/nest.cjs'),
+            'node lab/transport.cjs || { test "$?" -eq 42 && exec node lab/transport.cjs; }',
         ];
   const env = { ...process.env };
   // Only ephemeral, least-privilege or disposable reference credentials.

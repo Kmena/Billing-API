@@ -4,7 +4,7 @@
 
 **Referencia Git** `rf01-stag-r2` sobre `qubix/billing-rf01`. El motor de la rama parte de `4c684b4d` y este corte incorpora la utilidad administrativa de adopción de VT05, sus pruebas y las dos guías. La etiqueta identifica código. Las bases de datos, credenciales, binarios, XML y permisos de emisión pertenecen a la instalación y quedan fuera del repositorio.
 
-La aplicación consumidora decide qué cobrar, a quién, cuándo corregir y cómo contabilizar el resultado. Billing controla la autorización por empresa y operación, reserva la identidad fiscal, genera los comprobantes, los firma, gestiona la comunicación con Hacienda y conserva la evidencia. El flujo RF-01 funciona sin un servicio NestJS, Prisma ni un intermediario histórico. El árbol raíz conserva el sistema de referencia y sus propios scripts.
+La aplicación consumidora decide qué cobrar, a quién, cuándo corregir y cómo contabilizar el resultado. Billing controla la autorización por empresa y operación, reserva la identidad fiscal, genera los comprobantes, los firma, gestiona la comunicación con Hacienda y conserva la evidencia. El flujo RF-01 funciona sin un servicio NestJS, Prisma ni un intermediario histórico. La etiqueta anterior conserva el sistema de referencia y sus scripts. El [Dockerfile actual](../Dockerfile) prepara el entorno de compilación y QA de Rust con los recursos de esta rama.
 
 ## 1. Mapa de componentes
 

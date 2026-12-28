@@ -1,29 +1,27 @@
-node_modules/
-dist/
-.env*
-*.p12
-*.pfx
-*.key
-*.pem
-*.crt
-.git/
-# Build-time administration scripts import test/helpers/test-database-safety.ts.
-# Tests are not copied into the final runner image.
-coverage/
-*.log
-.DS_Store
-Thumbs.db
-*.tsbuildinfo
-prisma/dev.db
-docs/
-specs/
-# Never send runtime fiscal evidence, local validation evidence, or backups to the daemon.
-storage/
-secrets-storage/
-secret-backups/
-output/
-tmp/
-backups/
-*.backup
-*.bak
-*.sql
+# Solo recursos de compilación y pruebas.
+**
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/build.rs
+!rust/src/**
+!rust/examples/**
+!rust/migrations/**
+!rust/bootstrap/**
+!rust/signing/**
+!rust/tests/**
+!rust/lab/transition.sql
+!rust/vt02/vt02.rs
+!rust/vt02/local.py
+!rust/vt03/main.rs
+!rust/vt03/tls.rs
+**/.env*
+**/.secrets/**
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.key
+**/*.sealed
+**/*.log
+**/*.dump
+**/*.pyc
+**/__pycache__/**

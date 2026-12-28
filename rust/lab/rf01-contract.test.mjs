@@ -4,7 +4,7 @@ import { billingLab } from './rf01-client.mjs';
 const read = path => readFileSync(new URL(path,import.meta.url),'utf8');
 const config = read('../delivery.conf');
 const routes = [...config.matchAll(/location ~ (\S+) \{/g)].map(m=>new RegExp(m[1]));
-const old = new RegExp(read('./transition.cjs').match(/location ~ (\S+) \{/)[1]);
+const old = new RegExp(read('./legacy-route.regex').trim());
 assert.match(read('../proxy.inc'),/proxy_next_upstream off;/);
 const original = 'aaaabbbb-cccc-dddd-eeee-1234567890ab';
 for (const id of [original, original.toUpperCase(), 'AAAA'+original.slice(4)]) {

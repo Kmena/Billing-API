@@ -1,0 +1,1 @@
+^/(health/ready|api/v1/(invoices|fiscal-documents/[0-9A-Fa-f-]+|companies/[0-9A-Fa-f-]+/fiscal-documents/SANDBOX/invoices(/[0-9A-Fa-f-]+/(submit|submission|artifacts(/[0-9A-Fa-f-]+/download)?))?))$

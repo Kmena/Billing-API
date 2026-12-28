@@ -1,7 +1,11 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { metrics } = require('./docker.cjs');
-const policy = require('../../scripts/qq01/fixtures.json').benchmark;
+// Frozen read-pilot budget from rf01-stag-r2. No reference service required.
+const policy = Object.freeze({
+  warmup: 4, requests: 20, concurrency: 2, repetitions: 2,
+  maxErrors: 0, maxP95Ratio: 1.2, maxRssRatio: 1.25, maxCpuRatio: 1.25,
+});
 const round = (n) => Math.round(n * 100) / 100;
 const median = (xs) => {
   xs.sort((a, b) => a - b);
@@ -96,7 +100,7 @@ function compare(results) {
     cpuMs: policy.maxCpuRatio,
   };
   const accepted = Object.entries(limits).every(
-    ([name, limit]) => summary.rust[name] <= summary.nest[name] * limit,
+    ([name, limit]) => summary.rust[name] <= summary.reference[name] * limit,
   );
   console.log(accepted ? 'CONTINUE' : 'STOP', limits);
   assert(accepted, 'Budget exceeded');

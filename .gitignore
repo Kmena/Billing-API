@@ -1,81 +1,48 @@
-# SDD specifications — intentionally local-only, never committed
-# All SDD specification packages, planning documents and SDD implementation
-# artifacts are local to the developer's machine and must not be versioned.
-specs/
-
-# Documentation
-# Project-level documentation under docs/ is version-controlled.
-# Ignore only generated, temporary, sensitive or local-only documentation below.
-# docs/audit/drafts/     ← example: uncomment to ignore draft audit files only
-
-# Dependencies
+# Compilación y auxiliares locales
+target/
 node_modules/
-
-# Build output
+__pycache__/
+*.py[cod]
+*.class
+*.log
+*.tmp
+*.temp
+logs/
+test-output/
+coverage/
 dist/
 build/
+specs/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
 
-# Environment files — NEVER commit secrets
+# Configuración, acceso y material fiscal
 .env
-.env.local
-.env.*.local
+.env.*
 *.local.env
-
-# Certificates and private keys — NEVER commit
+.secrets/
+secrets-local/
+secrets-storage/
+secret-backups/
 *.p12
 *.pfx
 *.key
 *.pem
 *.crt
-
-# Signed fiscal documents — contain real fiscal data; must never be committed
+*.sealed
+*.dump
+*.backup
+*.bak
 SIGNED_*.xml
 /storage/*
 !/storage/.billing-fiscal-storage-root
-/secrets-storage/
-/secret-backups/
 
-# Test output — generated during test runs; never commit
-# test-output/ covers all subdirectories including F4-S evidence.
-# Added by TASK-003.
-test-output/
-
-# Runtime secrets directory — NEVER commit operator secrets here
-# Place .p12 certificates, PINs and credentials under .secrets/ or secrets-local/
-# These directories must be gitignored BEFORE secrets are placed there.
-.secrets/
-secrets-local/
-
-# Editor directories and files
-.idea/
-.vscode/
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Logs
-logs/
-*.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# Jest coverage
-coverage/
-
-# Prisma
-prisma/dev.db
-
-# Temporary files
-*.tmp
-*.temp
-__pycache__/
-
-# TypeScript incremental build
-*.tsbuildinfo
+# Diagnósticos privados de escenarios anteriores. build.rs usa otras fuentes.
+/rust/vt01/
+/rust/vt02/run.py
+/rust/vt03/Cargo.lock
+/rust/vt03/Cargo.toml
+/rust/vt03/private.py
+/rust/vt03/test-local.py

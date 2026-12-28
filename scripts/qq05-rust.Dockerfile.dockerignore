@@ -1,6 +1,0 @@
-**
-!src/modules/fiscal-documents/infrastructure/xml/xsd11/xmlschema-validator.py
-!src/modules/fiscal-documents/infrastructure/xml/xsd11/requirements.txt
-!resources/hacienda/v4.4/*.xsd
-!resources/hacienda/v4.4/manifest.json
-!resources/hacienda/xmldsig-core-schema.xsd

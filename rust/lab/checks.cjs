@@ -6,44 +6,6 @@ const { withServer, isReady } = require('./docker.cjs');
 const root = '/api/v1/fiscal-documents/';
 const publicMessage = 'An unexpected error occurred.';
 
-// Exercise only the public branch of the actual filter against a synthetic
-// Error. No application boot, production environment or connection is needed.
-function publicFailure(correlationId) {
-  const { fromRoot } = require('../../scripts/qq01/reference.cjs');
-  const ts = fromRoot('ts-node').register({
-    project: fromRoot.resolve('./tsconfig.json'),
-    transpileOnly: true,
-    compilerOptions: { moduleResolution: 'node', module: 'commonjs' },
-  });
-  try {
-    fromRoot('reflect-metadata');
-    const { GlobalExceptionFilter } = fromRoot('./src/api/filters/global-exception.filter');
-    let result;
-    const filter = new GlobalExceptionFilter('production');
-    filter.logger.error = (event) => assert(!JSON.stringify(event).includes('synthetic-only'));
-    filter.catch(new Error('synthetic-only'), {
-      switchToHttp: () => ({
-        getRequest: () => ({ correlationId, method: 'GET', url: root + 'not-a-uuid' }),
-        getResponse: () => ({
-          status: (status) => ({
-            json: (body) => {
-              result = { status, body };
-            },
-          }),
-        }),
-      }),
-    });
-    assert.equal(result.status, 500);
-    assert.equal(result.body.error.code, 'INTERNAL_SERVER_ERROR');
-    assert.equal(result.body.error.message, publicMessage);
-    assert.equal(result.body.error.correlationId, correlationId);
-    assert.equal(new Date(result.body.error.timestamp).toISOString(), result.body.error.timestamp);
-    return result.body.error.message;
-  } finally {
-    ts.enabled(false);
-  }
-}
-
 async function contract(
   { endpoint, reload },
   { keys, invoice, exempt, unknown },
@@ -51,6 +13,7 @@ async function contract(
   reference,
   outage,
 ) {
+  assert.equal(kind, 'rust');
   const correlation = 'pilot-private-correlation';
   const responses = {};
   async function check(label, path, key, status, requestId = correlation) {
@@ -75,16 +38,6 @@ async function contract(
       ]);
       assert.equal(body.error.code, 'INTERNAL_SERVER_ERROR');
       assert.equal(body.error.correlationId, requestId);
-      if (kind === 'nest') {
-        const expected = publicFailure(requestId);
-        assert(typeof body.error.message === 'string' && body.error.message.length > 0);
-        if (body.error.message !== expected) {
-          console.log(
-            'invalidId error.message: test filter exposes internal detail, using verified public message',
-          );
-          body.error.message = expected;
-        }
-      }
       assert.equal(body.error.message, publicMessage);
     }
     if (label === 'invalidIdNoKey') {
@@ -188,10 +141,8 @@ async function contract(
     await check('outageDocument', path, keys.active, 401);
     assert.equal(responses.outageDocument.body.error.message, 'API key authentication failed.');
   });
-  // Prisma can retain closed sessions in its pool. Observe the delay until
-  // both a health probe and an authenticated GET succeed. Never replay a POST.
+  // Never replay a POST. Once the Rust pool reports ready, the first GET must work.
   const start = performance.now();
-  let stale = 0;
   for (;;) {
     assert(performance.now() - start < 30000, 'Read recovery timed out');
     const ready = await fetch(endpoint + '/health/ready', {
@@ -205,35 +156,24 @@ async function contract(
         signal: AbortSignal.timeout(7000),
       });
       const data = await read.json();
-      if (read.status === 200) {
-        assert.equal(data.id, invoice.id);
-        break;
-      }
-      assert.equal(kind, 'nest');
-      assert.equal(read.status, 401);
-      assert.equal(data.error.message, 'API key authentication failed.');
-      stale++;
+      assert.equal(read.status, 200);
+      assert.equal(data.id, invoice.id);
+      break;
     }
     await sleep(250);
   }
-  console.log(
-    kind,
-    'recovered ms',
-    Math.round(performance.now() - start),
-    'stale auth sessions',
-    stale,
-  );
+  console.log(kind, 'recovered ms', Math.round(performance.now() - start));
   await check('recovered', '/health/ready', null, 200);
   assert.equal(isReady(responses.recovered.status, responses.recovered.body), true);
   await check('recoveredFE', path, keys.active, 200);
   return responses;
 }
 
-async function transport(owner, nest) {
+async function transport(owner, settings) {
   await owner.query(
     'CREATE TABLE transport_probe (id text PRIMARY KEY, attempts int NOT NULL DEFAULT 1, done boolean NOT NULL DEFAULT false)',
   );
-  await withServer('transport', nest, async ({ endpoint, stopProxy }) => {
+  await withServer('transport', settings, async ({ endpoint, stopProxy }) => {
     const id = randomUUID();
     const headers = {
       'X-API-Key': 'pilot-private-key',

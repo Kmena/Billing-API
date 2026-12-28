@@ -29,6 +29,10 @@ async fn verify_event(
     safe(&event.to_string());
     let (action, scope) = match op {
         Invoice => ("invoice.create", "invoices:write"),
+        DisposeInvoice => ("invoice.dispose-unsent", "invoices:write"),
+        Ticket => ("ticket.create", "tickets:write"),
+        ReadTicket => ("ticket.read", "tickets:read"),
+        ReadTicketIdentity => ("ticket.identity.read", "tickets:read"),
         CreditNote => ("credit-note.create", "credit-notes:write"),
         DebitNote => ("debit-note.create", "debit-notes:write"),
         Respond { .. } => ("receiver-message.create", "receiver-messages:write"),

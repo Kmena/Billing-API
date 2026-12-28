@@ -1,172 +1,39 @@
-name: CI
+name: Billing Rust
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, qubix/billing-rf01]
   pull_request:
-    branches: [main, develop]
 
-env:
-  NODE_VERSION: '24'
-  DATABASE_URL: 'postgresql://billing:billing_password@localhost:5432/billing_test'
+permissions:
+  contents: read
 
 jobs:
-  # ── Gate 1: Lint ─────────────────────────────────────────────────────────────
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Generate Prisma client
-        run: npx prisma generate
-
-      - name: Run ESLint
-        run: npm run lint:check
-
-  # ── Gate 2: Type Check ───────────────────────────────────────────────────────
-  typecheck:
-    name: Type Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          node-version: '24'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Verificar el cliente generado y el contrato de rutas
+        run: |
+          node rust/lab/generate-rf01.mjs --check
+          node rust/lab/rf01-contract.test.mjs
 
-      - name: Generate Prisma client
-        run: npx prisma generate
+      - name: Construir con el paquete fiscal y las dependencias bloqueadas
+        run: docker build -t billing-rust-qa .
 
-      - name: Run TypeScript type check
-        run: npm run typecheck
-
-  # ── Gate 3: Unit Tests ───────────────────────────────────────────────────────
-  test:
-    name: Unit & Integration Tests
-    runs-on: ubuntu-latest
-    needs: [lint, typecheck]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Setup Python for XSD 1.1 validation
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install XSD validator dependencies
-        run: python -m pip install -r src/modules/fiscal-documents/infrastructure/xml/xsd11/requirements.txt
-
-      - name: Generate Prisma client
-        run: npx prisma generate
-
-      - name: Run tests without database access
-        run: npm test -- --silent
-        env:
-          NODE_OPTIONS: '--experimental-vm-modules'
-          JWT_SECRET: ci-test-jwt-secret-32-chars-minimum
-          NODE_ENV: test
-          SECRET_PROVIDER: env
-          USE_REAL_HACIENDA: 'false'
-
-      - name: Verify P0 safety contracts
-        run: npm run test:safety
-
-      - name: Verify static test safety
-        run: npm run test:safety:static
-
-      - name: Run database concurrency tests in disposable PostgreSQL
-        run: npm run test:db-regression:disposable
-
-  # ── Gate 4: Build ────────────────────────────────────────────────────────────
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    needs: [lint, typecheck]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Generate Prisma client
-        run: npx prisma generate
-
-      - name: Build application
-        run: npm run build
-
-  # ── Gate 5: E2E Tests ────────────────────────────────────────────────────────
-  e2e:
-    name: E2E Tests
-    runs-on: ubuntu-latest
-    needs: [test, build]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Check out pinned Inventori integration client
-        uses: actions/checkout@v4
-        with:
-          repository: Kmena/inventory-api
-          ref: edb1e05186d296e3699c71306913f16aee470d1e
-          path: .ci/inventory-api
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Setup Python for XSD 1.1 validation
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install XSD validator dependencies
-        run: python -m pip install -r src/modules/fiscal-documents/infrastructure/xml/xsd11/requirements.txt
-
-      - name: Generate Prisma client
-        run: npx prisma generate
-
-      - name: Run E2E tests in disposable PostgreSQL
-        run: npm run test:e2e:disposable
-        env:
-          FISCAL_WORKER_ENABLE_IN_TESTS: 'true'
-          INVENTORI_BILLING_CLIENT_PATH: ${{ github.workspace }}/.ci/inventory-api/inventory-api/src/services/billing-api-client.service.js
-          JWT_SECRET: ci-e2e-jwt-secret-32-chars-minimum
-          NODE_ENV: test
-          SECRET_PROVIDER: env
-          USE_REAL_HACIENDA: 'false'
+      - name: Verificar los targets y las pruebas unitarias sin servicios
+        run: |
+          docker run --rm --network none --pull=never billing-rust-qa sh -ec '
+            cargo check --offline --locked --all-targets
+            cargo test --offline --locked --lib
+            cargo check --offline --locked --all-targets --features lab
+            cargo test --offline --locked --lib --features lab
+          '
