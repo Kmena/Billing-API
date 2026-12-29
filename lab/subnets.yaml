@@ -1,0 +1,10 @@
+# Optional override for hosts whose automatic Docker address pools are exhausted.
+networks:
+  lab:
+    ipam:
+      config:
+        - subnet: "${BILLING_LAB_SUBNET:-10.253.116.0/28}"
+  ingress:
+    ipam:
+      config:
+        - subnet: "${BILLING_INGRESS_SUBNET:-10.253.116.16/28}"

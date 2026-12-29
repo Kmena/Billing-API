@@ -10,3 +10,6 @@ rust/lab/rf01.openapi.json -text
 rust/lab/rf01-client.mjs -text
 # El generador incorpora su propia fuente al cliente y compara los bytes.
 rust/lab/generate-rf01.mjs text eol=lf
+lab/** text eol=lf
+compose.yaml text eol=lf
+Dockerfile text eol=lf

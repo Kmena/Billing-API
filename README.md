@@ -4,13 +4,25 @@ Conector fiscal de Costa Rica para aplicaciones que emiten comprobantes o regist
 
 | Para empezar | Contenido |
 |---|---|
+| [Laboratorio Docker](docs/RF01-DOCKER.md) | Arranque desde cero, empresa sintética, M2M y ejemplo de integración con simulador TLS. |
 | [Arquitectura y operación](docs/RF01-ARQUITECTURA.md) | Puertos, Nginx, API, PostgreSQL, workers, almacenamiento, recuperación y diagramas. |
 | [Integración de un backend](docs/RF01-INTEGRACION.md) | Permisos, contrato v1, ejemplos JSON, idempotencia, estados y descarga de XML. |
 | [Desarrollo y pruebas](rust/README.md) | Perfiles de compilación, recursos y límites del laboratorio. |
 
+## Arranque rápido con Docker Compose
+
+Con Docker Linux y Compose v2, desde la raíz del clon:
+
+```sh
+docker compose up -d --build --wait
+docker compose run --rm --no-deps -T client
+```
+
+El primer comando prepara el laboratorio y publica Nginx en [127.0.0.1:8080](http://127.0.0.1:8080/health/ready). El segundo procesa una FE **ficticia** por el simulador, comprueba idempotencia y descarga ambos XML. No requiere cuenta fiscal. Para detenerlo conservando datos usá `docker compose down`. Consultá [la guía de Docker](docs/RF01-DOCKER.md) para conectar tu aplicación.
+
 ## Alcance verificable
 
-El punto de referencia `rf01-stag-r2` acredita cuatro casos en Hacienda STAG, FE gravada, TE sin receptor, NC total y ND sobre FE. TE identificado, NC parcial y mensajes receptores 05, 06 y 07 tienen evidencia en laboratorio. Las correcciones sobre TE siguen bloqueadas. Este corte mantiene las restricciones de SANDBOX y exige una autorización independiente por orden.
+El punto de referencia `rf01-stag-r2` acredita FE gravada, TE sin receptor, NC total y ND sobre FE en STAG. Las rondas posteriores de la rama acreditaron TE identificado, NC parcial y dos TE avanzados. Los mensajes receptores 05, 06 y 07 tienen evidencia de laboratorio independiente. Las correcciones sobre TE siguen bloqueadas. Ninguna autorización de STAG se incluye en el paquete.
 
 ## Comprobación local sin emitir
 

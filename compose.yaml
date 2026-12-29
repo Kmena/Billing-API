@@ -1,0 +1,167 @@
+name: billing-rust-lab
+
+# All fiscal processes are confined to lab. Only the HTTP proxy has a host route.
+networks:
+  lab:
+    internal: true
+  ingress:
+
+volumes:
+  postgres:
+  db-init:
+  signing:
+  mock:
+  client:
+  artifacts:
+  tokens:
+
+x-lab: &lab
+  image: "${COMPOSE_PROJECT_NAME}-runtime:lab"
+  pull_policy: never
+  user: "10001:10001"
+  networks: [lab]
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777"]
+  ulimits:
+    core: 0
+
+x-api-volumes: &api-volumes
+  - ./lab:/lab:ro
+  - ./rust/migrations:/src/migrations:ro
+  - signing:/exchange:ro
+  - artifacts:/store
+  - tokens:/tokens
+
+x-server: &server
+  <<: *lab
+  volumes: *api-volumes
+  working_dir: /src
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777
+    - /etc/ssl/certs:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700
+  entrypoint: ["/usr/bin/python3", "-IB", "/lab/run.py"]
+  depends_on:
+    init:
+      condition: service_completed_successfully
+    vt04-sim:
+      condition: service_healthy
+    db:
+      condition: service_healthy
+
+services:
+  bootstrap:
+    <<: *lab
+    build:
+      context: .
+      target: lab
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    entrypoint: ["/usr/bin/python3", "-IB", "/lab/bootstrap.py"]
+    volumes:
+      - ./lab:/lab:ro
+      - db-init:/db-init
+      - signing:/exchange
+      - artifacts:/store
+      - mock:/mock
+      - tokens:/tokens
+      - client:/client
+
+  db:
+    image: postgres:15-alpine
+    networks: [lab]
+    environment:
+      POSTGRES_DB: vt06
+      POSTGRES_PASSWORD_FILE: /db-init/root
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - db-init:/db-init:ro
+      - ./lab/init.sql:/docker-entrypoint-initdb.d/10-billing.sql:ro
+      - ./rust/bootstrap/baseline.sql:/lab/baseline.sql:ro
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vt06 -d vt06"]
+      start_period: 5m
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  init:
+    <<: *lab
+    working_dir: /src
+    entrypoint: ["/usr/bin/python3", "-IB", "/lab/run.py", "init"]
+    volumes:
+      - ./lab:/lab:ro
+      - ./rust/migrations:/src/migrations:ro
+      - signing:/exchange
+      - client:/client
+      - artifacts:/store
+      - tokens:/tokens
+    depends_on:
+      db:
+        condition: service_healthy
+
+  vt04-sim:
+    <<: *lab
+    volumes:
+      - ./lab:/lab:ro
+      - mock:/mock
+    entrypoint: ["/usr/bin/python3", "-IB", "/lab/sim.py"]
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3", "-IB", "/lab/check.py", "tls"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+
+  billing-api:
+    <<: *server
+    command: ["api"]
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3", "-IB", "/lab/check.py", "api"]
+      start_period: 2m
+      interval: 5s
+      timeout: 4s
+      retries: 15
+
+  worker:
+    <<: *server
+    command: ["worker"]
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3", "-IB", "/lab/check.py", "worker"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+
+  nginx:
+    image: nginx:stable-alpine
+    networks: [lab, ingress]
+    ports:
+      - "127.0.0.1:${BILLING_LAB_PORT:-8080}:8080"
+    volumes:
+      - ./rust/delivery.conf:/etc/nginx/nginx.conf:ro
+      - ./rust/proxy.inc:/src/proxy.inc:ro
+    depends_on:
+      billing-api:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health/live"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+
+  client:
+    <<: *lab
+    profiles: ["tools"]
+    entrypoint: []
+    volumes:
+      - client:/client:ro
+      - ./lab:/lab:ro
+    command: ["python3", "-IB", "/lab/smoke.py"]

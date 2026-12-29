@@ -1,9 +1,9 @@
-# Imagen de compilación y QA. No inicia servicios ni incluye secretos.
+# QA por defecto. Compose selecciona lab con el simulador fijado al compilar.
 FROM python:3.12 AS validator
 RUN pip install --no-cache-dir --no-compile --only-binary=:all: --target=/deps \
         xmlschema==4.3.2 elementpath==5.1.4
 
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS toolchain
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update && apt-get install -y --no-install-recommends \
         libcurl4-openssl-dev python3 python3-xmlsec python3-cryptography python3-lxml openjdk-17-jdk-headless \
@@ -17,9 +17,25 @@ RUN /usr/bin/python3 -I -c "import xmlsec, cryptography, lxml, xmlschema, elemen
         /usr/bin/python3 -I /opt/billing/xmlschema-validator.py compile "$schema" || exit 1; \
     done
 WORKDIR /src
+
+FROM toolchain AS source
 COPY rust/ ./
+RUN cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+
+FROM source AS lab-build
+RUN CARGO_PROFILE_DEV_DEBUG=0 cargo build --offline --locked --features lab \
+        --bins --example vt04_seed --example lab_m2m \
+    && mkdir -p /out \
+    && cp target/debug/billing-read target/debug/billing-worker \
+        target/debug/examples/vt04_seed target/debug/examples/lab_m2m /out/
+
+FROM toolchain AS lab
+COPY --from=lab-build /out/ /usr/local/bin/
+USER 10001:10001
+CMD ["billing-read"]
+
+FROM source AS qa
 RUN /usr/bin/python3 -IB tests/cl03_xsd.py
-RUN cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" \
-    && cargo test --offline --locked --lib --no-run \
+RUN cargo test --offline --locked --lib --no-run \
     && cargo test --offline --locked --lib --features lab --no-run
 CMD ["cargo", "test", "--offline", "--locked", "--lib"]

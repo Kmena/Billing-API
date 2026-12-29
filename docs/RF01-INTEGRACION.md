@@ -4,7 +4,7 @@
 
 El backend decide la operación comercial y conserva su identidad. Billing asigna la numeración fiscal, valida y firma, y su trabajador gestiona el transporte. Para una venta, el backend crea el documento, solicita su preparación y, por separado, pide su envío. **El alta de un mensaje receptor (MR) ya encola el trabajo.** Exige la decisión explícita del comprador antes de enviar ese JSON a Billing.
 
-Esta guía cubre la API v1 de CL02 con simulador TLS o conector nativo para SANDBOX. STAG R2 acreditó cuatro órdenes concretas, TE gravado, NC total sobre FE, FE y ND sobre FE. Esas autorizaciones se consumieron. La NC parcial y los MR cuentan con evidencia local. Las correcciones sobre TE siguen bloqueadas. Producción queda excluida.
+Para preparar un entorno sintético usá el [laboratorio Docker](RF01-DOCKER.md). Esta guía cubre la API v1 con simulador TLS o conector nativo para SANDBOX. STAG R2 acreditó TE gravado, NC total sobre FE, FE y ND sobre FE. R3 añadió TE identificado y NC parcial. Las autorizaciones se consumieron. Los MR cuentan con evidencia local independiente. Las correcciones sobre TE siguen bloqueadas. Producción queda excluida.
 
 ## Conexión y permisos
 

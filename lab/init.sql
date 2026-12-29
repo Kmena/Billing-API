@@ -1,0 +1,7 @@
+\set ON_ERROR_STOP on
+\set db_key `cat /db-init/app`
+CREATE ROLE vt06 LOGIN PASSWORD :'db_key' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+GRANT CREATE ON DATABASE vt06 TO vt06;
+GRANT CREATE ON SCHEMA public TO vt06;
+SET ROLE vt06;
+\i /lab/baseline.sql
