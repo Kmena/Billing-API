@@ -328,6 +328,46 @@ async fn sign_locked(
             return Err(e);
         }
     };
+    finish_locked(pool,tx,event,allowed,Signer::Standard(key,proof.is_some()),target,kind,id,lease).await
+}
+
+#[cfg(all(feature="lab",feature="lab-multi"))]
+pub(super) async fn prepare_invoice(
+    pool:&PgPool, proof:auth::InvoiceApplicant<'_>, id:Uuid,
+) -> Result<Signed> {
+    if std::env::var_os("BILLING_LAB_PREPARE").is_some_and(|mode|mode!="atomic") {
+        return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"));
+    }
+    let _slot=SLOTS.acquire().await.unwrap();
+    let mut tx=pool.begin().await?;
+    let mut event=Event::new();
+    let owner=invoice_scope::Owner::bind(&mut tx,proof,None,id,invoice_scope::Purpose::Prepare,&mut event).await?;
+    finish_locked(pool,tx,event,owner.allowed(),Signer::Owner(&owner),owner.target,Kind::Invoice,id,None).await
+}
+
+enum Signer<'a> {
+    Standard(&'a auth::Key,bool),
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    Owner(&'a invoice_scope::Owner<'a>),
+}
+
+impl Signer<'_> {
+    async fn check(
+        &self,tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,doc:Document,event:&mut Event,
+    ) -> Result<()> {
+        match self {
+            Self::Standard(key,_)=>access::authorize(tx,key,doc.target,doc.kind.operation(""),event).await.map(|_|()),
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            Self::Owner(owner)=>owner.check(tx).await,
+        }
+    }
+}
+
+async fn finish_locked(
+    pool:&PgPool, mut tx:sqlx::Transaction<'_,sqlx::Postgres>, mut event:Event, allowed:Allowed,
+    signer:Signer<'_>, target:Target, kind:Kind, id:Uuid, lease:Option<&ReceiverLease<'_>>,
+) -> Result<Signed> {
+    let actor=allowed.actor;
     let doc = Document {
         tenant: allowed.tenant,
         target,
@@ -335,16 +375,16 @@ async fn sign_locked(
         kind,
     };
     if let Some(lease) = lease {
-        lease.lock(&mut tx, doc, key.id).await?;
+        lease.lock(&mut tx, doc, actor).await?;
     }
     doc.lock(&mut tx).await?;
-    delivery::permit::document(&mut tx,id,key.id,doc.mr()).await?;
+    delivery::permit::document(&mut tx,id,actor,doc.mr()).await?;
     let status = doc.preparation_status(&mut tx, true).await?;
     let mut files = if lease.is_some() { Publication::staged() } else { Publication::default() };
     if let Some(stored) = doc.existing(&mut tx).await? {
-        if proof.is_some() {
+        if !matches!(signer,Signer::Standard(_,false)) {
             // Freshness can expire while waiting for the document row.
-            if let Err(denial) = access::authorize(&mut tx, key, target, op, &mut event).await {
+            if let Err(denial) = signer.check(&mut tx, doc, &mut event).await {
                 return reject_publication(pool, tx, files, event, doc, denial).await;
             }
         }
@@ -358,11 +398,11 @@ async fn sign_locked(
         return Ok(stored);
     }
     let result = doc
-        .generate(&mut tx, allowed, &mut event, &mut files, status, lease)
+        .generate(&mut tx, allowed, &mut event, &mut files, status, lease, &signer)
         .await;
     match result {
         Ok(data) => {
-            if let Err(denial) = access::authorize(&mut tx, key, target, op, &mut event).await {
+            if let Err(denial) = signer.check(&mut tx, doc, &mut event).await {
                 return reject_publication(pool, tx, files, event, doc, denial).await;
             }
             delivery::permit::signature(&mut tx,id,&data,true).await?;
@@ -370,7 +410,7 @@ async fn sign_locked(
                 &mut tx,
                 doc.tenant,
                 target,
-                Some(key.id),
+                Some(actor),
                 "fiscal-xml.signed",
                 id,
                 "VERIFIED",
@@ -397,7 +437,7 @@ async fn sign_locked(
                 &mut db,
                 doc.tenant,
                 target,
-                Some(key.id),
+                Some(actor),
                 "fiscal-xml.signing-rejected",
                 id,
                 &err.code,
@@ -411,20 +451,27 @@ async fn sign_locked(
 impl Document {
     async fn generate(
         self,
-        db: &mut PgConnection,
+        db: &mut sqlx::Transaction<'_,sqlx::Postgres>,
         allowed: Allowed,
         event: &mut Event,
         files: &mut Publication,
         status: &'static str,
         lease: Option<&ReceiverLease<'_>>,
+        _signer:&Signer<'_>,
     ) -> Result<Signed> {
         let company = identity(db, self.tenant, self.target).await?;
         let (certificate,fp):(Uuid,String)=sqlx::query_as("SELECT id,coalesce(fingerprint_sha256,'') FROM fiscal_signing_certificates
             WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND status='ACTIVE' FOR SHARE")
-            .bind(self.tenant).bind(self.target.company).bind(self.target.environment.name()).fetch_optional(&mut *db)
+            .bind(self.tenant).bind(self.target.company).bind(self.target.environment.name()).fetch_optional(&mut **db)
             .await?.ok_or_else(||Denied::new(422,"ACTIVE_CERTIFICATE_MISSING"))?;
-        let (_, rendered) =
-            xml::render(db, allowed, self.target, self.kind, self.id, event).await?;
+        let (_, rendered) = match _signer {
+            Signer::Standard(..)=>xml::render(db,allowed,self.target,self.kind,self.id,event).await?,
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            Signer::Owner(owner)=>{
+                let secrets=access::invoice_lab::issuer::check(&owner.grant).await;
+                xml::render_with(db,allowed,self.target,self.kind,self.id,event,&secrets).await?
+            }
+        };
         if self.mr() {
             let supplier = rendered
                 .supplier
@@ -435,7 +482,16 @@ impl Document {
         let prior = self.prior(db, &original).await?;
         xml::validation::validate(self.kind, &original).await?;
         self.check_reference_age(db).await?;
-        let output = engine::process(self.target, &fp, &company, Some(&original)).await?;
+        let output=match _signer {
+            Signer::Standard(..)=>engine::process(self.target,&fp,&company,Some(&original)).await?,
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            Signer::Owner(owner)=>{
+                let material=access::invoice_lab::issuer::for_signer(&owner.grant,&fp).await
+                    .ok_or_else(||Denied::new(422,"FISCAL_SIGNING_CERTIFICATE_SECRET_UNAVAILABLE"))?;
+                owner.check(db).await?;
+                engine::process_material(material,&fp,&company,Some(&original)).await?
+            }
+        };
         let signed = text(&output, "signed")?;
         xml::validation::signed(self.kind, signed).await?;
         let valid: bool = sqlx::query_scalar(
@@ -444,7 +500,7 @@ impl Document {
         )
         .bind(certificate)
         .bind(text(&output, "to")?)
-        .fetch_one(&mut *db)
+        .fetch_one(&mut **db)
         .await?;
         if !valid {
             return Err(Denied::new(422, "CERTIFICATE_EXPIRED"));

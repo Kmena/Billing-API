@@ -179,6 +179,13 @@ pub(super) async fn render(
     id: Uuid,
     event: &mut Event,
 ) -> Result<(Allowed, Rendered)> {
+    render_with(tx,allowed,target,kind,id,event,&EnvironmentSecrets).await
+}
+
+pub(super) async fn render_with(
+    tx:&mut PgConnection, allowed:Allowed, target:Target, kind:Kind, id:Uuid,
+    event:&mut Event, secrets:&impl access::SecretProvider,
+) -> Result<(Allowed,Rendered)> {
     let mut xml = Xml::new(kind);
     let op = kind.operation("");
     if !matches!(target.environment, Environment::Sandbox)
@@ -215,7 +222,7 @@ pub(super) async fn render(
         allowed,
         target,
         kind.operation(&original),
-        &EnvironmentSecrets,
+        secrets,
         event,
     )
     .await?;

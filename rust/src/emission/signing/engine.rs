@@ -60,6 +60,12 @@ pub(super) async fn process(
     let (p12, pin) = EnvironmentSecrets
         .signing_material(target, fp)
         .ok_or_else(|| Denied::new(422, "FISCAL_SIGNING_CERTIFICATE_SECRET_UNAVAILABLE"))?;
+    process_material((p12,pin),fp,identity,xml).await
+}
+
+pub(super) async fn process_material(
+    (p12,pin):(String,String), fp:&str, identity:&Identity, xml:Option<&str>,
+) -> Result<Value> {
     let mut request =
         json!({"p12":p12,"pin":pin,"fingerprint":fp,"number":identity.0,"type":identity.1});
     if let Some(xml) = xml {

@@ -198,12 +198,36 @@ async fn verify_header<'a>(
 #[cfg(all(feature="lab",feature="lab-multi"))]
 pub(crate) struct InvoiceApplicant<'a>(VerifiedRequest<'a>);
 
+// The existing prepare route has no company in the URL. Classify once,
+// without ever exposing a v2 identity as a legacy VerifiedRequest.
+#[cfg(all(feature="lab",feature="lab-multi"))]
+pub(crate) enum Preparation<'a> {
+    Legacy(VerifiedRequest<'a>),
+    Invoice(InvoiceApplicant<'a>),
+}
+
+#[cfg(all(feature="lab",feature="lab-multi"))]
+pub(crate) async fn preparation<'a>(
+    headers: &'a HeaderMap, pool: &PgPool,
+) -> Result<Preparation<'a>,Failure> {
+    let proof = verify_header(headers,pool).await?;
+    if proof.profile.as_deref() == Some("billing-consumer-v2") {
+        InvoiceApplicant::from_proof(proof).map(Preparation::Invoice)
+    } else {
+        Ok(Preparation::Legacy(proof))
+    }
+}
+
 #[cfg(all(feature="lab",feature="lab-multi"))]
 impl<'a> InvoiceApplicant<'a> {
     pub(crate) async fn verify(headers: &'a HeaderMap, pool: &PgPool) -> Result<Self, Failure> {
         if !crate::access::invoice_lab::enabled() { return Err(forbidden_profile()); }
-        let proof = verify_header(headers, pool).await?;
-        if proof.environment != "TEST" || proof.profile.as_deref() != Some("billing-consumer-v2") {
+        Self::from_proof(verify_header(headers, pool).await?)
+    }
+
+    fn from_proof(proof: VerifiedRequest<'a>) -> Result<Self,Failure> {
+        if !crate::access::invoice_lab::enabled() || proof.environment != "TEST"
+            || proof.profile.as_deref() != Some("billing-consumer-v2") {
             return Err(forbidden_profile());
         }
         Ok(Self(proof))

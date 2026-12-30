@@ -310,6 +310,15 @@ pub(in crate::emission) async fn read(
         "receiver-messages" => (Operation::ReadReceiverMessage, Kind::Accept),
         _ => return Err(missing()),
     };
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    if resource=="invoices" && access::invoice_lab::enabled() && !delivery::permitted(target.company) {
+        let purpose=if selector.is_some() { invoice_scope::Purpose::Download } else { invoice_scope::Purpose::List };
+        let (mut tx,owner)=invoice_scope::Owner::open(pool,headers,target,id,purpose,&mut Event::new()).await?;
+        let answer=read_owned(&mut tx,owner.allowed(),target,kind,id,selector).await?;
+        owner.check(&mut tx).await?;
+        tx.commit().await?;
+        return Ok(answer);
+    }
     let key = auth::authenticate(headers, pool)
         .await
         .map_err(|e| Denied::new(e.status().as_u16(), e.code))?;
@@ -327,6 +336,14 @@ pub(in crate::emission) async fn read(
             return Err(e);
         }
     };
+    let answer=read_owned(&mut tx,grant,target,kind,id,selector).await?;
+    tx.commit().await?;
+    Ok(answer)
+}
+
+async fn read_owned(
+    mut tx:&mut PgConnection, grant:Allowed,target:Target,kind:Kind,id:Uuid,selector:Option<&str>,
+) -> Result<Output> {
     let doc = Document {
         tenant: grant.tenant,
         target,
@@ -374,7 +391,7 @@ pub(in crate::emission) async fn read(
             &mut tx,
             grant.tenant,
             target,
-            Some(key.id),
+            Some(grant.actor),
             "fiscal-artifact.download",
             uuid(text(item, "id")?)?,
             "VERIFIED",
@@ -390,6 +407,5 @@ pub(in crate::emission) async fn read(
         }
         Output::Index(entries)
     };
-    tx.commit().await?;
     Ok(answer)
 }

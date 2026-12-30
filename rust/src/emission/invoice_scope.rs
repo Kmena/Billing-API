@@ -1,10 +1,13 @@
 //! Only the explicit FE route in the synthetic clone can construct a command.
-//! Never enqueue, prepare, inherit the v1 namespace, or read a peer's order.
+//! Each subsequent operation must reacquire ownership. No v1 fallback.
 use super::*;
 use crate::access::invoice_lab::{self, Resolution};
 
 const HASH_VERSION: &str = "billing-rust.fe.v1";
 fn denied() -> Denied { Denied::new(403, "FISCAL_ISSUANCE_BLOCKED") }
+
+mod ownership;
+pub(super) use ownership::{Owner, Purpose};
 
 // The complete FE response is returned on both create and replay. Require
 // explicit read rights too. F1 already holds the actor and grant row locks.

@@ -35,26 +35,35 @@ pub(crate) struct Resolution {
     pub point: Uuid,
     pub version: i64,
     revisions: Value,
+    read_only: bool,
 }
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
 async fn snapshot(
     tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
+    read_only: bool,
 ) -> Result<Resolution, Denied> {
     let rows = sqlx::query_as::<_, (Uuid,Uuid,Uuid,Uuid,i64,Value)>(include_str!("invoice_lab.sql"))
         .bind(proof.id()).bind(target.company).bind(point)
-        .bind(Operation::Invoice.policy().1)
+        .bind(if read_only { Operation::ReadInvoiceIdentity.policy().1 } else { Operation::Invoice.policy().1 })
+        .bind(read_only)
         .fetch_all(&mut **tx).await?;
     let [row] = rows.as_slice() else { return Err(deny()); };
     Ok(Resolution {
-        actor: proof.id(), company: target.company, tenant: row.0,
+        actor: proof.id(), company: target.company, tenant: row.0, read_only,
         consumer: row.1, association: row.2, point: row.3, version: row.4, revisions: row.5.clone(),
     })
 }
 
 pub(crate) async fn resolve(
     tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
+) -> Result<Resolution, Denied> {
+    resolve_for(tx,proof,target,point,false).await
+}
+
+pub(crate) async fn resolve_for(
+    tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>, read_only:bool,
 ) -> Result<Resolution, Denied> {
     if !enabled() || !matches!(target.environment, Environment::Sandbox) { return Err(deny()); }
     // Match v1 lock order. Wait for company/identity changes before taking
@@ -72,7 +81,7 @@ pub(crate) async fn resolve(
         .bind(proof.id()).bind(target.company)
         .fetch_optional(&mut **tx).await?.ok_or_else(deny)?;
     proof.recheck(&locked).map_err(|_| deny())?;
-    let scope = snapshot(tx, proof, target, point).await?;
+    let scope = snapshot(tx, proof, target, point, read_only).await?;
     revalidate(tx, proof, target, point, &scope).await?;
     Ok(scope)
 }
@@ -83,7 +92,7 @@ pub(crate) async fn revalidate(
 ) -> Result<(), Denied> {
     // Fresh statement under the same transaction after any grant/point wait.
     if !enabled() || !matches!(target.environment, Environment::Sandbox)
-        || expected != &snapshot(tx,proof,target,point).await? { return Err(deny()); }
+        || expected != &snapshot(tx,proof,target,point,expected.read_only).await? { return Err(deny()); }
     Ok(())
 }
 
@@ -113,4 +122,4 @@ pub(crate) async fn preview(
 
 #[cfg(test)]
 #[path="invoice_lab_tests.rs"]
-mod tests;
+pub(crate) mod tests;

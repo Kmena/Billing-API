@@ -8,6 +8,9 @@ use axum::{
 };
 use std::collections::HashMap;
 
+#[cfg(all(feature="lab",feature="lab-multi"))]
+mod scoped_invoice;
+
 pub(in crate::emission) async fn submission(
     State(pool): State<PgPool>,
     Path(path): Path<HashMap<String, String>>,
@@ -25,6 +28,13 @@ pub(in crate::emission) async fn submission(
             "receiver-messages" if uri.path().ends_with("/reconcile")=>"RECEIVER_ACCEPT",
             _=>return Err(missing()),
         };
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        if ty=="INVOICE" && access::invoice_lab::enabled() && !permitted(target.company) {
+            if method!=Method::GET && !(method==Method::POST && uri.path().ends_with("/submit")) {
+                return Err(blocked());
+            }
+            return scoped_invoice::request(&pool,&headers,target,uuid(&path["id"])?,id,method==Method::POST).await;
+        }
         let mr=resource=="receiver-messages";
         let operation=if mr {Operation::ReconcileReceiverMessage} else {kind(ty)?.operation("")};
         let key=auth::authenticate(&headers,&pool).await.map_err(|e|Denied::new(e.status().as_u16(),e.code))?;
@@ -110,15 +120,7 @@ async fn admit(
     }
     credentials(db, doc).await?;
     let signed = eligible(db, doc, true).await?;
-    let sid:Uuid=sqlx::query_scalar("INSERT INTO fiscal_submissions(id,tenant_id,company_id,fiscal_document_id,environment,document_type,
-        clave,signed_xml_sha256,signed_xml_storage_key,status,next_attempt_at,updated_at)
-        SELECT gen_random_uuid(),d.tenant_id,d.company_id,d.id,d.environment,d.type,d.clave,x.signed_xml_sha256,x.signed_xml_storage_key,
-        'QUEUED',timezone('UTC',now()),timezone('UTC',now()) FROM fiscal_documents d JOIN fiscal_xml_artifacts x ON x.fiscal_document_id=d.id
-        WHERE d.id=$1 AND x.signed_xml_sha256=$2 AND x.signing_certificate_id=$3 AND x.signature_verified_at IS NOT NULL RETURNING id")
-        .bind(doc.id).bind(&signed.digest).bind(signed.certificate).fetch_one(&mut *db).await?;
-    let job:Uuid=sqlx::query_scalar("INSERT INTO fiscal_jobs(id,submission_id,actor_id,phase,correlation_id,policy)
-        VALUES(gen_random_uuid(),$1,$2,'TOKEN',$3,$4) RETURNING id")
-        .bind(sid).bind(actor).bind(id).bind(policy()?).fetch_one(&mut *db).await?;
+    let (sid,job)=enqueue(db,doc,actor,id,&signed).await?;
     if secure() {
         let order:String=sqlx::query_scalar("INSERT INTO fiscal_tls_orders(job_id,document_id,company_id,tenant_id,
             route,idempotency_key,clave,signed_sha256)
@@ -129,6 +131,21 @@ async fn admit(
         permit::job(db,job,doc.id,actor,false).await?;
     }
     Ok(sid)
+}
+
+async fn enqueue(
+    db:&mut PgConnection,doc:Document,actor:Uuid,id:Uuid,signed:&signing::Signed,
+) -> Result<(Uuid,Uuid)> {
+    let sid:Uuid=sqlx::query_scalar("INSERT INTO fiscal_submissions(id,tenant_id,company_id,fiscal_document_id,environment,document_type,
+        clave,signed_xml_sha256,signed_xml_storage_key,status,next_attempt_at,updated_at)
+        SELECT gen_random_uuid(),d.tenant_id,d.company_id,d.id,d.environment,d.type,d.clave,x.signed_xml_sha256,x.signed_xml_storage_key,
+        'QUEUED',timezone('UTC',now()),timezone('UTC',now()) FROM fiscal_documents d JOIN fiscal_xml_artifacts x ON x.fiscal_document_id=d.id
+        WHERE d.id=$1 AND x.signed_xml_sha256=$2 AND x.signing_certificate_id=$3 AND x.signature_verified_at IS NOT NULL RETURNING id")
+        .bind(doc.id).bind(&signed.digest).bind(signed.certificate).fetch_one(&mut *db).await?;
+    let job:Uuid=sqlx::query_scalar("INSERT INTO fiscal_jobs(id,submission_id,actor_id,phase,correlation_id,policy)
+        VALUES(gen_random_uuid(),$1,$2,'TOKEN',$3,$4) RETURNING id")
+        .bind(sid).bind(actor).bind(id).bind(policy()?).fetch_one(&mut *db).await?;
+    Ok((sid,job))
 }
 
 async fn reconcile(

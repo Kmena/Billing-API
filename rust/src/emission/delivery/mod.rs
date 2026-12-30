@@ -197,6 +197,16 @@ async fn eligible(
     if !permitted(doc.target.company) || !matches!(doc.target.environment, Environment::Sandbox) {
         return Err(blocked());
     }
+    let (signed,fingerprint)=signed_evidence(db,doc,submitting).await?;
+    if let Some(fp)=fingerprint {
+        EnvironmentSecrets.signing_material(doc.target, &fp).ok_or_else(blocked)?;
+    }
+    Ok(signed)
+}
+
+async fn signed_evidence(
+    db:&mut PgConnection, doc:Document, submitting:bool,
+) -> Result<(signing::Signed,Option<String>)> {
     if doc.preparation_status(db, submitting).await? != "READY_TO_SUBMIT" {
         return Err(blocked());
     }
@@ -212,14 +222,18 @@ async fn eligible(
          AND active_from <= timezone('UTC',clock_timestamp()) AND valid_to>timezone('UTC',clock_timestamp())
          AND extracted_identity_number=(SELECT identification_number FROM companies WHERE id=$2 AND status='ACTIVE')")
             .bind(signed.certificate).bind(doc.target.company).bind(doc.tenant).fetch_optional(db).await?.flatten();
-        EnvironmentSecrets
-            .signing_material(doc.target, &fp.ok_or_else(blocked)?)
-            .ok_or_else(blocked)?;
+        return Ok((signed,Some(fp.ok_or_else(blocked)?)));
     }
-    Ok(signed)
+    Ok((signed,None))
 }
 
 async fn credentials(db: &mut PgConnection, doc: Document) -> Result<String> {
+    credentials_with(db,doc,&EnvironmentSecrets).await
+}
+
+async fn credentials_with(
+    db:&mut PgConnection, doc:Document, provider:&impl access::SecretProvider,
+) -> Result<String> {
     let reference: Option<String> = sqlx::query_scalar(
         "SELECT secret_reference FROM hacienda_connections
         WHERE tenant_id=$1 AND company_id=$2 AND environment='SANDBOX' AND status='CONNECTED'",
@@ -228,7 +242,7 @@ async fn credentials(db: &mut PgConnection, doc: Document) -> Result<String> {
     .bind(doc.target.company)
     .fetch_optional(db)
     .await?;
-    if !access::connection_available(doc.target, reference.as_deref(), &EnvironmentSecrets) {
+    if !access::connection_available(doc.target, reference.as_deref(), provider) {
         return Err(conflict("HACIENDA_CONNECTION_NOT_CONNECTED"));
     }
     reference.ok_or_else(blocked)

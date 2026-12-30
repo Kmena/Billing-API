@@ -8,7 +8,7 @@ fn feature_alone_is_not_activation() {
     assert!(!enabled());
 }
 
-fn headers(index:usize, role:&str) -> Result<HeaderMap, &'static str> {
+pub(crate) fn headers(index:usize, role:&str) -> Result<HeaderMap, &'static str> {
     // Only pre-existing synthetic aliases from the isolated fixture.
     let file = format!("/keys/actors/{role}-{index}");
     let data = std::fs::read(file).map_err(|_| "synthetic fixture")?;
@@ -19,7 +19,7 @@ fn headers(index:usize, role:&str) -> Result<HeaderMap, &'static str> {
     Ok(headers)
 }
 
-async fn check_scope() -> Result<(), &'static str> {
+pub(crate) async fn lab_pool() -> Result<PgPool, &'static str> {
     if !enabled() { return Err("disabled"); }
     let options = env::var("DATABASE_URL").map_err(|_| "no catalog")?
         .parse::<PgConnectOptions>().map_err(|_| "invalid catalog")?;
@@ -28,6 +28,11 @@ async fn check_scope() -> Result<(), &'static str> {
     { return Err("not scope database"); }
     let pool = PgPoolOptions::new().max_connections(2).connect_with(options).await
         .map_err(|_|"catalog inaccessible")?;
+    Ok(pool)
+}
+
+async fn check_scope() -> Result<(), &'static str> {
+    let pool=lab_pool().await?;
     let mut actors=BTreeSet::new();
     let mut tenants=BTreeSet::new();
     let mut companies=BTreeSet::new();

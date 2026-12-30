@@ -1,4 +1,4 @@
-//! Synthetic clone only. No raw value leaves the blocking check.
+//! Only the verified synthetic issuer supplies the signing process.
 use super::{Resolution, enabled};
 use crate::access::{SecretKind, SecretProvider};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -60,7 +60,7 @@ fn inspect(data: &[u8], tenant: Uuid, company: Uuid) -> Option<Readiness> {
 }
 
 #[cfg(target_os="linux")]
-fn check_file(tenant: Uuid, company: Uuid) -> Option<Readiness> {
+fn checked_packet(tenant: Uuid, company: Uuid) -> Option<(Readiness,Vec<u8>)> {
     use std::{fs,io::Read,os::unix::fs::{MetadataExt,OpenOptionsExt},path::Path};
     const MAX:u64 = 2_097_152;
     let directory = Path::new("/exchange/issuers").join(company.to_string());
@@ -73,16 +73,35 @@ fn check_file(tenant: Uuid, company: Uuid) -> Option<Readiness> {
     let mut bytes=Vec::new();
     file.take(MAX+1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX { return None; }
-    inspect(&bytes,tenant,company)
+    Some((inspect(&bytes,tenant,company)?,bytes))
 }
 
 #[cfg(not(target_os="linux"))]
-fn check_file(_:Uuid,_:Uuid) -> Option<Readiness> { None }
+fn checked_packet(_:Uuid,_:Uuid) -> Option<(Readiness,Vec<u8>)> { None }
+
+fn material(checked:&Readiness, bytes:&[u8], company:Uuid, fp:&str) -> Option<(String,String)> {
+    let cert=format!("fiscal-certs/{company}/sandbox/cert-{fp}");
+    let pin=format!("fiscal-certs/{company}/sandbox/pin-{fp}");
+    if !checked.available(SecretKind::Certificate,&cert) ||
+       !checked.available(SecretKind::Pin,&pin) { return None; }
+    let packet:Value=serde_json::from_slice(bytes).ok()?;
+    let envelope:Value=serde_json::from_str(packet["env"][&cert].as_str()?).ok()?;
+    Some((envelope["pkcs12Base64"].as_str()?.to_owned(),packet["env"][&pin].as_str()?.to_owned()))
+}
+
+pub(crate) async fn for_signer(scope:&Resolution, fp:&str) -> Option<(String,String)> {
+    if !enabled() || scope.read_only { return None; }
+    let (tenant,company,fp)=(scope.tenant,scope.company,fp.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let (checked,bytes)=checked_packet(tenant,company)?;
+        material(&checked,&bytes,company,&fp)
+    }).await.ok().flatten()
+}
 
 pub(crate) async fn check(scope:&Resolution) -> Readiness {
     if !enabled() { return Readiness::default(); }
     let (tenant,company)=(scope.tenant,scope.company);
-    tokio::task::spawn_blocking(move || check_file(tenant,company))
+    tokio::task::spawn_blocking(move || checked_packet(tenant,company).map(|(checked,_)|checked))
         .await.ok().flatten().unwrap_or_default()
 }
 
@@ -105,6 +124,9 @@ mod tests {
         let bytes=record.to_string();
         let checked=inspect(bytes.as_bytes(),tenant,company).unwrap();
         assert!(checked.available(SecretKind::Certificate,&cert));
+        assert!(material(&checked,bytes.as_bytes(),company,&fp).is_some());
+        assert!(material(&checked,bytes.as_bytes(),other,&fp).is_none());
+        assert!(material(&checked,bytes.as_bytes(),company,&"0".repeat(64)).is_none());
         assert!(checked.available(SecretKind::Pin,&pin));
         assert!(checked.available(SecretKind::Hacienda,&connection));
         assert!(!checked.available(SecretKind::Hacienda,&cert));

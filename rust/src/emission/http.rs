@@ -251,6 +251,18 @@ async fn read_sale(State(pool): State<PgPool>, Path(path): Params, headers: Head
     let id=correlation(&headers);
     let result=async {
         let target=scoped(&path)?;
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        if access::invoice_lab::enabled() && path["resource"]=="invoices" && !delivery::permitted(target.company) {
+            let doc=uuid(&path["id"])?;
+            let (mut tx,owner)=invoice_scope::Owner::open(
+                &pool,&headers,target,doc,invoice_scope::Purpose::Read,&mut Event::new()).await?;
+            let scope=Scope{tenant:owner.grant.tenant,actor:owner.grant.actor,target,
+                op:Operation::ReadInvoiceIdentity,correlation:id};
+            let body=document::fetch(&mut tx,&scope,doc,"INVOICE").await?;
+            owner.check(&mut tx).await?;
+            tx.commit().await?;
+            return Ok((StatusCode::OK,body));
+        }
         if !delivery::secure() || !delivery::permitted(target.company) || !matches!(target.environment,Environment::Sandbox) {
             return Err(missing())
         }
@@ -289,6 +301,15 @@ async fn prepare_xml(
 ) -> Response {
     let result=async{
         let id=uuid(&path["id"])?;
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        let proof=match auth::preparation(&headers,&pool).await.map_err(|e|Denied::new(e.status().as_u16(),e.code))? {
+            auth::Preparation::Legacy(request)=>request,
+            auth::Preparation::Invoice(applicant)=>{
+                let signed=signing::prepare_invoice(&pool,applicant,id).await?;
+                return prepared(&pool,id,signed).await;
+            }
+        };
+        #[cfg(not(all(feature="lab",feature="lab-multi")))]
         let proof=auth::authenticate_request(&headers,&pool).await.map_err(|e|Denied::new(e.status().as_u16(),e.code))?;
         let (company,environment,ty):(Uuid,String,String)=sqlx::query_as("SELECT d.company_id,d.environment::text,d.type::text
             FROM fiscal_documents d JOIN api_keys k ON k.tenant_id=d.tenant_id JOIN api_key_companies a
@@ -308,6 +329,12 @@ async fn prepare_xml(
             "DEBIT_NOTE"=>xml::Kind::DebitNote,_=>return Err(missing())
         };
         let signed=signing::sign_request(&pool,proof,target(&company.to_string(),&environment)?,kind,id).await?;
+        prepared(&pool,id,signed).await
+    }.await;
+    response(correlation(&headers), result, false)
+}
+
+async fn prepared(pool:&PgPool,id:Uuid,signed:signing::Signed)->Result<Reply> {
         let value=sqlx::query_scalar(r#"SELECT jsonb_build_object('fiscalDocumentId',d.id,'status',d.status,
             'artifactId',x.id,'schemaVersion',x.schema_version,'unsignedXmlSha256',x.unsigned_xml_sha256,
             'signedXmlSha256',x.signed_xml_sha256,'signedAt',to_char(x.signed_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
@@ -317,10 +344,8 @@ async fn prepare_xml(
             AND d.company_id=x.company_id AND d.environment=x.environment AND d.type=x.document_type
             WHERE d.id=$1 AND x.signed_xml_sha256=$2 AND x.signing_certificate_id=$3
             AND x.schema_version='v4.4' AND x.xml_profile_version='serializer-v1'"#)
-            .bind(id).bind(signed.digest).bind(signed.certificate).fetch_one(&pool).await?;
+            .bind(id).bind(signed.digest).bind(signed.certificate).fetch_one(pool).await?;
         Ok((StatusCode::CREATED,value))
-    }.await;
-    response(correlation(&headers), result, false)
 }
 
 async fn artifacts(State(pool): State<PgPool>, Path(path): Params, headers: HeaderMap) -> Response {
