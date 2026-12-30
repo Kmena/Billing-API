@@ -38,6 +38,8 @@ x-server: &server
   <<: *lab
   volumes: *api-volumes
   working_dir: /src
+  environment:
+    BILLING_LAB_MMAP: "${BILLING_LAB_MMAP-default}"
   tmpfs:
     - /tmp:rw,nosuid,nodev,mode=1777
     - /etc/ssl/certs:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700

@@ -1,0 +1,112 @@
+"""Run offline from the repository root. Compose config never starts services."""
+import json
+import os
+from pathlib import Path, PurePosixPath
+import runpy
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SELECTOR = "BILLING_LAB_MMAP"
+THRESHOLD = "MALLOC_MMAP_THRESHOLD_"
+
+
+class LabPath(PurePosixPath):
+    """No access to /exchange, /client or the system trust store."""
+
+    def is_file(self):
+        return True
+
+    def exists(self):
+        return True
+
+    def stat(self):
+        return os.stat_result((0,) * 6 + (1,) + (0,) * 3)
+
+    def read_text(self):
+        return "a" * 64
+
+    def read_bytes(self):
+        if self.name == "app.json":
+            return b'{"companyId":"00000000-0000-4000-8000-000000000606","env":{}}'
+        if self.name == "ca.pem":
+            return b"synthetic"
+        raise AssertionError("unexpected LAB file")
+
+    def write_bytes(self, data):
+        assert self.name == "ca-certificates.crt" and data == b"synthetic"
+
+    def unlink(self, **kwargs):
+        assert self.name == "seed.json"
+
+
+class MmapTest(unittest.TestCase):
+    def launch(self, mode, role="worker", error=None):
+        host = {THRESHOLD: "1", "GLIBC_TUNABLES": "ignored", "MALLOC_ARENA_MAX": "1"}
+        if mode is not None:
+            host[SELECTOR] = mode
+        script = str(ROOT / "lab/run.py")
+        with (
+            patch.dict(os.environ, host, clear=True),
+            patch.object(sys, "argv", [script, role]),
+            patch("pathlib.Path", LabPath),
+            patch("os.umask"),
+            patch("os.execve") as execute,
+            patch("subprocess.run") as seed,
+        ):
+            if role == "init" or error:
+                with self.assertRaises(SystemExit) as stop:
+                    runpy.run_path(script)
+                execute.assert_not_called()
+                self.assertEqual(stop.exception.code, error or 0)
+                if error:
+                    seed.assert_not_called()
+                    return None
+                seed.assert_called_once()
+                return seed.call_args.kwargs["env"]
+            runpy.run_path(script)
+            execute.assert_called_once()
+            return execute.call_args.args[2]
+
+    def test_worker_opt_in_and_reversal(self):
+        baseline = self.launch(None)
+        for k in (SELECTOR, THRESHOLD, "GLIBC_TUNABLES", "MALLOC_ARENA_MAX"):
+            self.assertNotIn(k, baseline)
+        self.assertEqual(baseline["BILLING_TRANSPORT"], "SIMULATOR_TLS")
+        self.assertEqual(baseline["USE_REAL_HACIENDA"], "false")
+        self.assertEqual(self.launch("128k"), {**baseline, THRESHOLD: "131072"})
+        self.assertEqual(self.launch("default"), baseline)
+
+    def test_no_arbitrary_input(self):
+        for role in ("api", "worker"):
+            for mode in ("", "131072", "128K", "128k ", "auto"):
+                with self.subTest(role=role, mode=mode):
+                    self.launch(mode, role, "LAB_MMAP_CONFIG")
+
+    def test_init_unchanged(self):
+        self.assertEqual(self.launch(None, "init"), self.launch("128k", "init"))
+
+    def test_compose_passes_only_the_selector_to_servers(self):
+        for mode in (None, "default", "128k", ""):
+            env = dict(os.environ, COMPOSE_DISABLE_ENV_FILE="1", MALLOC_MMAP_THRESHOLD_="1")
+            env.pop(SELECTOR, None)
+            if mode is not None:
+                env[SELECTOR] = mode
+            config = subprocess.check_output(
+                ["docker", "compose", "-f", "compose.yaml", "config", "--format", "json"],
+                cwd=ROOT, env=env,
+            )
+            for name, service in json.loads(config)["services"].items():
+                variables = service.get("environment", {})
+                self.assertNotIn(THRESHOLD, variables)
+                if name in ("billing-api", "worker"):
+                    self.assertEqual(variables[SELECTOR], "default" if mode is None else mode)
+                else:
+                    self.assertNotIn(SELECTOR, variables)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -93,6 +93,13 @@ if role == "init":
     sys.exit(0)
 
 binary = {"api": "billing-read", "worker": "billing-worker"}[role]
+# Pass just the fixed glibc option to Rust. Never forward allocator settings
+# from the host, and leave initialization and signer self-checks unchanged.
+mode = os.environ.get("BILLING_LAB_MMAP", "default")
+if mode == "128k":
+    env["MALLOC_MMAP_THRESHOLD_"] = "131072"
+elif mode != "default":
+    sys.exit("LAB_MMAP_CONFIG")
 if role == "api":
     try:
         check_signer()
