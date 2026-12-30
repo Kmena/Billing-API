@@ -106,6 +106,10 @@ if mode == "128k":
 elif mode != "default":
     sys.exit("LAB_MMAP_CONFIG")
 if role == "api":
+    prepare = os.environ.get("BILLING_LAB_PREPARE", "atomic")
+    if prepare not in ("atomic", "split"):
+        sys.exit("LAB_PREPARE_CONFIG")
+    env["BILLING_LAB_PREPARE"] = prepare
     try:
         check_signer()
     except Exception:

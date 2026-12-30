@@ -123,6 +123,9 @@ services:
 
   billing-api:
     <<: *server
+    environment:
+      BILLING_LAB_MMAP: "${BILLING_LAB_MMAP-default}"
+      BILLING_LAB_PREPARE: "${BILLING_LAB_PREPARE-atomic}"
     command: ["api"]
     healthcheck:
       test: ["CMD", "/usr/bin/python3", "-IB", "/lab/check.py", "api"]

@@ -4,6 +4,8 @@ mod engine;
 pub(in crate::emission) use engine::{authority,verify_supplier};
 mod evidence;
 mod preparation;
+#[cfg(feature = "lab")]
+mod split;
 pub(super) use evidence::{check_original, save_response, stored_response};
 pub(super) use storage::Publication;
 mod storage;
@@ -194,6 +196,38 @@ pub async fn sign(
     authorized_sign(pool, key, target, kind, id, None).await
 }
 
+#[cfg(any(feature = "lab", test))]
+fn split_selected(kind: Kind, mode: Option<&str>, simulated: bool) -> Result<bool> {
+    match mode {
+        None | Some("atomic") => Ok(false),
+        Some("split") if cfg!(feature = "lab") && simulated => Ok(kind == Kind::Invoice),
+        _ => Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED")),
+    }
+}
+
+#[test]
+fn split_requires_explicit_simulated_lab_invoice() {
+    for kind in [
+        Kind::Invoice, Kind::Ticket, Kind::CreditNote, Kind::DebitNote,
+        Kind::Accept, Kind::Partial, Kind::Reject,
+    ] {
+        for mode in [None, Some("atomic")] {
+            assert!(matches!(split_selected(kind, mode, true), Ok(false)));
+            assert!(matches!(split_selected(kind, mode, false), Ok(false)));
+        }
+        for mode in ["", "SPLIT", "split ", "other"] {
+            assert!(split_selected(kind, Some(mode), true).is_err());
+        }
+        assert!(split_selected(kind, Some("split"), false).is_err());
+        let chosen = split_selected(kind, Some("split"), true);
+        if cfg!(feature = "lab") {
+            assert_eq!(chosen.unwrap(), kind == Kind::Invoice);
+        } else {
+            assert!(chosen.is_err());
+        }
+    }
+}
+
 pub(super) async fn sign_request(
     pool: &PgPool,
     proof: auth::VerifiedRequest<'_>,
@@ -201,6 +235,15 @@ pub(super) async fn sign_request(
     kind: Kind,
     id: Uuid,
 ) -> Result<Signed> {
+    #[cfg(feature = "lab")]
+    {
+        let mode = std::env::var_os("BILLING_LAB_PREPARE");
+        let setting = mode.as_ref().map(|v| v.to_str()
+            .ok_or_else(|| Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))).transpose()?;
+        if split_selected(kind, setting, delivery::simulation())? {
+            return split::run(pool, &proof, target, kind, id).await;
+        }
+    }
     sign_locked(pool, &proof.key, Some(&proof), target, kind, id, None).await
 }
 
@@ -234,6 +277,35 @@ async fn reject_publication(
     Err(denial)
 }
 
+async fn locked_grant(
+    db: &mut PgConnection,
+    key: &auth::Key,
+    proof: Option<&auth::VerifiedRequest<'_>>,
+    target: Target,
+    kind: Kind,
+    event: &mut Event,
+) -> Result<Allowed> {
+    let op = kind.operation("");
+    // Acquire the existing locks before checking the request's binding. Scope
+    // is read in the next statement so a blocked lock sees current grants.
+    let locked = sqlx::query_as::<_, auth::LockedKey>(
+        "SELECT k.id,k.key_prefix,k.key_hash,k.tenant_id,k.environment::text,k.integration_profile,
+        k.status='REVOKED' OR k.revoked_at IS NOT NULL,
+        k.status='EXPIRED' OR coalesce(k.expires_at<=clock_timestamp(),false)
+        FROM api_keys k JOIN tenants t ON t.id=k.tenant_id
+        JOIN api_key_companies a ON a.api_key_id=k.id JOIN companies c ON c.id=a.company_id AND c.tenant_id=t.id
+        WHERE k.id=$1 AND c.id=$2 FOR SHARE OF c,t,k,a")
+        .bind(key.id).bind(target.company).fetch_optional(&mut *db).await?;
+    let current = access::authorize(db, key, target, op, event).await;
+    match (proof, locked) {
+        (Some(request), Some(row)) => request.recheck(&row)
+            .map_err(|e| Denied::new(e.status().as_u16(), e.code))
+            .and(current),
+        (_, None) if current.is_ok() => Err(Denied::new(403, "API_KEY_COMPANY_NOT_AUTHORIZED")),
+        _ => current,
+    }
+}
+
 async fn sign_locked(
     pool: &PgPool,
     key: &auth::Key,
@@ -247,24 +319,7 @@ async fn sign_locked(
     let mut tx = pool.begin().await?;
     let mut event = Event::new();
     let op = kind.operation("");
-    // Acquire the existing locks before checking the request's binding. Scope
-    // is read in the next statement so a blocked lock sees current grants.
-    let locked = sqlx::query_as::<_, auth::LockedKey>(
-        "SELECT k.id,k.key_prefix,k.key_hash,k.tenant_id,k.environment::text,k.integration_profile,
-        k.status='REVOKED' OR k.revoked_at IS NOT NULL,
-        k.status='EXPIRED' OR coalesce(k.expires_at<=clock_timestamp(),false)
-        FROM api_keys k JOIN tenants t ON t.id=k.tenant_id
-        JOIN api_key_companies a ON a.api_key_id=k.id JOIN companies c ON c.id=a.company_id AND c.tenant_id=t.id
-        WHERE k.id=$1 AND c.id=$2 FOR SHARE OF c,t,k,a")
-        .bind(key.id).bind(target.company).fetch_optional(&mut *tx).await?;
-    let current = access::authorize(&mut tx, key, target, op, &mut event).await;
-    let grant = match (proof, locked) {
-        (Some(request), Some(row)) => request.recheck(&row)
-            .map_err(|e| Denied::new(e.status().as_u16(), e.code))
-            .and(current),
-        (_, None) if current.is_ok() => Err(Denied::new(403, "API_KEY_COMPANY_NOT_AUTHORIZED")),
-        _ => current,
-    };
+    let grant = locked_grant(&mut tx, key, proof, target, kind, &mut event).await;
     event.record(&mut tx, target, op, &grant).await?;
     let allowed = match grant {
         Ok(a) => a,

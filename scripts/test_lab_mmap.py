@@ -44,8 +44,10 @@ class LabPath(PurePosixPath):
 
 
 class MmapTest(unittest.TestCase):
-    def launch(self, mode, role="worker", error=None, wake=None):
+    def launch(self, mode, role="worker", error=None, wake=None, prepare=None):
         host = {THRESHOLD: "1", "GLIBC_TUNABLES": "ignored", "MALLOC_ARENA_MAX": "1"}
+        if prepare is not None:
+            host["BILLING_LAB_PREPARE"] = prepare
         if wake is not None:
             host["BILLING_WORKER_WAKE"] = wake
         if mode is not None:
@@ -92,6 +94,13 @@ class MmapTest(unittest.TestCase):
         for invalid in ("", "disabled", "EVENTS", "poll "):
             self.launch(None, error="LAB_WORKER_WAKE_CONFIG", wake=invalid)
 
+    def test_prepare_selector_is_strict_and_api_only(self):
+        for mode in ("atomic", "split"):
+            for role in ("init", "worker"):
+                self.assertNotIn("BILLING_LAB_PREPARE", self.launch(None, role, prepare=mode))
+        for mode in ("", "SPLIT", "atomic ", "1"):
+            self.launch(None, "api", "LAB_PREPARE_CONFIG", prepare=mode)
+
     def test_no_arbitrary_input(self):
         for role in ("api", "worker"):
             for mode in ("", "131072", "128K", "128k ", "auto"):
@@ -102,10 +111,16 @@ class MmapTest(unittest.TestCase):
         self.assertEqual(self.launch(None, "init"), self.launch("128k", "init"))
 
     def test_compose_passes_only_the_selector_to_servers(self):
-        for mode, wake in [(None, None), ("default", "poll"), ("128k", "events"), ("", "")]:
+        for mode, wake, prepare in [
+            (None, None, None), ("default", "poll", "atomic"),
+            ("128k", "events", "split"), ("", "", ""),
+        ]:
             env = dict(os.environ, COMPOSE_DISABLE_ENV_FILE="1", MALLOC_MMAP_THRESHOLD_="1")
             env.pop(SELECTOR, None)
             env.pop("BILLING_WORKER_WAKE", None)
+            env.pop("BILLING_LAB_PREPARE", None)
+            if prepare is not None:
+                env["BILLING_LAB_PREPARE"] = prepare
             if wake is not None:
                 env["BILLING_WORKER_WAKE"] = wake
             if mode is not None:
@@ -117,6 +132,10 @@ class MmapTest(unittest.TestCase):
             for name, service in json.loads(config)["services"].items():
                 variables = service.get("environment", {})
                 self.assertNotIn(THRESHOLD, variables)
+                if name == "billing-api":
+                    self.assertEqual(variables["BILLING_LAB_PREPARE"], "atomic" if prepare is None else prepare)
+                else:
+                    self.assertNotIn("BILLING_LAB_PREPARE", variables)
                 if name == "worker":
                     self.assertEqual(variables["BILLING_WORKER_WAKE"], "events" if wake is None else wake)
                 else:
