@@ -307,7 +307,7 @@ async fn execute(
         _ if !matches!(target.environment, Environment::Sandbox) => {
             Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))
         }
-        _ if std::env::var("BILLING_PROCESS").as_deref() == Ok("api")
+        _ if crate::runtime::writing_api()
             && !delivery::permitted(target.company) =>
         {
             Err(Denied::new(403, "FISCAL_ISSUANCE_BLOCKED"))

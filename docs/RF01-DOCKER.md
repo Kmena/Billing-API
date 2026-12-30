@@ -13,7 +13,23 @@ docker compose up -d --build --wait
 docker compose ps -a
 ```
 
-Los procesos `bootstrap` e `init` terminan con código 0. PostgreSQL, el simulador, la API, el worker y Nginx permanecen en ejecución. El control de salud del worker solo comprueba el proceso. El cliente de prueba comprueba el procesamiento efectivo. Si ya usás el puerto 8080, definí `BILLING_LAB_PORT` antes de levantar el proyecto. En PowerShell, por ejemplo, `$env:BILLING_LAB_PORT = '18080'`. Conservá el valor para las siguientes invocaciones.
+Los procesos `bootstrap` e `init` terminan con código 0. PostgreSQL, el simulador, la API, el worker y Nginx permanecen en ejecución. En BA-01, la sonda del worker comprueba el ejecutable y la vigencia del último pulso de trabajo en el directorio temporal privado. El cliente de prueba comprueba el procesamiento efectivo. Si ya usás el puerto 8080, definí `BILLING_LAB_PORT` antes de levantar el proyecto. En PowerShell, por ejemplo, `$env:BILLING_LAB_PORT = '18080'`. Conservá el valor para las siguientes invocaciones.
+
+### BA-01 · Un ejecutable, tres modos
+
+Estas opciones requieren la versión BA-01. Usá el [Compose base](../compose.yaml) para ejecutar `billing api` y `billing worker` en procesos separados. El ejecutable `billing` sin argumentos selecciona `standalone`, con ambos roles en un proceso. Para probar la composición Standard sobre una instalación **detenida**, con Compose compatible con `!override`, usá el [archivo adicional](../compose.standalone.yaml).
+
+```sh
+docker compose -f compose.yaml -f compose.standalone.yaml config --quiet
+docker compose -f compose.yaml -f compose.standalone.yaml up -d --build --wait
+docker compose -f compose.yaml -f compose.standalone.yaml ps
+```
+
+Nginx mantiene el mismo destino `billing-api:3000`. En Standard, `billing-api` contiene también el procesador y la escala del servicio `worker` debe quedar en cero. Conservá ambos archivos en cada comando de esta modalidad. Los dos pools suman como máximo 13 conexiones. Compartir proceso implica compartir memoria, acceso a referencias autorizadas y destino ante caída del proceso. Elegí roles separados cuando se requiera esa frontera.
+
+**Cambio de topología o versión.** Conservá el directorio y la imagen exacta de cada versión por separado. Los contenedores montan scripts y configuración directamente desde ese directorio. Actualizarlo en caliente mezcla la sonda y el ejecutable de versiones diferentes. Para cambiar o volver atrás, frená las nuevas operaciones, drená las solicitudes y conciliá trabajos y reservas de preparación. Detené la composición anterior desde su propio directorio y con sus archivos mediante `docker compose down`, sin borrar volúmenes. Esperá el término del procesador anterior. Usá el mismo nombre de proyecto, los mismos volúmenes y los archivos correspondientes al destino para iniciar una sola composición. Verificá el ID de imagen, salud de API, un único consumidor y descargas de evidencia. La versión de control de BA-01 anterior a la unificación es `5718ffb`.
+
+**Salud y apagado.** `/health/live` comprueba el servidor y `/health/ready` conserva los detalles de la base. La sonda interna de Standalone comprueba además que el pulso del procesador tenga menos de 10 s. En modo combinado, la API calcula también la vigencia con reloj monotónico. Si pasan 10 s desde el último pulso confirmado, responde 503 a nuevos ingresos hasta recuperar el progreso. Mantiene las lecturas, las consultas por evidencia y los callbacks con sus controles. La API separada es independiente de este pulso. Si la tarea del procesador termina, el supervisor la reinicia con espera creciente entre 2 y 30 s. Durante la interrupción se mantienen disponibles las lecturas y se restringen nuevos ingresos. Ante SIGTERM se detienen nuevas reservas y se drenan las fases admitidas. Compose concede 150 s, con límite interno de 135 s. Si se agota, conciliá las reservas desde PostgreSQL antes de reanudar.
 
 Comprobá [la disponibilidad local](http://127.0.0.1:8080/health/ready). Deben aparecer `status: ok` y `details.database.status: up`. El puerto del ejemplo supone la configuración predeterminada.
 

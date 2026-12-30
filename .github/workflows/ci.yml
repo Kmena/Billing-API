@@ -48,7 +48,9 @@ jobs:
             test "$(docker image inspect -f '{{index .Config.Labels "io.qubix.billing.lab-profile"}}' "$image")" = "$profile"
             docker run --rm --network none --pull=never "$image" sh -ec '
               test "$(id -u):$(id -g)" = 10001:10001
-              for bin in billing-read billing-worker vt04_seed lab_m2m; do
+              test "$(readlink /usr/local/bin/billing-read)" = billing
+              test "$(readlink /usr/local/bin/billing-worker)" = billing
+              for bin in billing billing-read billing-worker vt04_seed lab_m2m; do
                 test -x "/usr/local/bin/$bin"
               done
             '

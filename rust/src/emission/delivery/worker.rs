@@ -10,15 +10,33 @@ mod preflight;
 #[cfg(not(feature = "lab"))]
 pub use preflight::preflight_read_only;
 
-pub async fn run(pool: PgPool) -> Result<()> {
-    let provider = Provider::new()?;
-    let owner = Uuid::new_v4();
-    let company = env::var("BILLING_STAG_ALLOWED_COMPANY_ID").map_err(|_| blocked())?;
-    let company = uuid(&company)?;
-    if !permitted(company) {
-        return Err(blocked());
+use crate::runtime::Control;
+
+pub(crate) struct Processor {
+    provider: Provider,
+    company: Uuid,
+}
+
+impl Processor {
+    pub(crate) fn new() -> Result<Self> {
+        let provider = Provider::new()?;
+        let company = env::var("BILLING_STAG_ALLOWED_COMPANY_ID").map_err(|_| blocked())?;
+        let company = uuid(&company)?;
+        if !permitted(company) {
+            return Err(blocked());
+        }
+        wake::configured()?;
+        Ok(Self { provider, company })
     }
-    wake::run(&pool, &provider, owner, company).await
+
+    pub(crate) async fn drive(&self, pool: &PgPool, mut control: Control) -> Result<()> {
+        wake::run(pool, &self.provider, Uuid::new_v4(), self.company, &mut control).await
+    }
+}
+
+pub async fn run(pool: PgPool) -> Result<()> {
+    let (_lifetime, control) = Control::unmanaged();
+    Processor::new()?.drive(&pool, control).await
 }
 
 mod wake;
@@ -363,14 +381,36 @@ fn t09_only_preparation_has_a_longer_slot() {
     assert_eq!(lease_seconds("PREPARE_MR", 300., true), 300.);
 }
 
-async fn tick(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid) -> Result<bool> {
-    let mut tx = pool.begin().await?;
-    // Serialize admission for one issuer only. A fresh snapshot after acquiring
-    // the lock makes the concurrency limit effective even for two processes.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,7))")
+async fn tick(
+    pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, control: &mut Control,
+) -> Result<bool> {
+    // Never leave an advisory lock waiter in PostgreSQL after local
+    // cancellation. Each failed attempt releases its transaction and pool
+    // connection before sleeping. Contention is not a successful empty poll.
+    let mut retry = 100;
+    let mut tx = loop {
+        if control.stopping() { return Ok(false); }
+        let mut candidate = pool.begin().await?;
+        let acquired: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,7))",
+        )
         .bind(company.to_string())
-        .execute(&mut *tx)
+        .fetch_one(&mut *candidate)
         .await?;
+        if acquired { break candidate; }
+        candidate.rollback().await?;
+        #[cfg(feature = "lab")]
+        if retry == 100 { eprintln!("billing: issuer admission busy"); }
+        tokio::select! {
+            biased;
+            _ = control.stopped() => return Ok(false),
+            _ = sleep(Duration::from_millis(retry)) => (),
+        }
+        retry = (retry * 2).min(500);
+    };
+    // A fresh statement after acquiring the same issuer lock sees the
+    // current admission limits. Keep it through the reservation commit.
+    if control.stopping() { return Ok(false); }
     let Some(row) = sqlx::query(CLAIM)
         .bind(company)
         .bind(route().ok_or_else(blocked)?)
@@ -483,6 +523,12 @@ async fn tick(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid) ->
         sqlx::query("UPDATE fiscal_submissions SET status='SUBMITTING',attempt_count=j.post_count,version=version+1,
          updated_at=timezone('UTC',clock_timestamp()) FROM fiscal_jobs j WHERE j.id=$1 AND fiscal_submissions.id=j.submission_id")
          .bind(job.id).execute(&mut *tx).await?;
+    }
+    // Until this commit the claim is provisional. After it, complete and
+    // fence the entire phase even if termination arrives during transport.
+    if control.stopping() {
+        tx.rollback().await?;
+        return Ok(false);
     }
     tx.commit().await?;
     let out = match job.execute(pool, provider).await {

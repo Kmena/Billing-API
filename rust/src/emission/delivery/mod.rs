@@ -11,6 +11,7 @@ mod https;
 mod worker;
 pub(super) use api::{callback, submission};
 pub use worker::run;
+pub(crate) use worker::Processor;
 #[cfg(not(feature = "lab"))]
 pub use worker::preflight_read_only;
 

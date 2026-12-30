@@ -88,15 +88,26 @@ pub(super) async fn verify(db: &PgPool, api: &mut Child, app: &App, calls: &Atom
         .unwrap();
     let mut restarted = service(false, B);
     observe(app, "blocked", B, false).await;
-    let waiting: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM pg_stat_activity
-        WHERE datname=current_database() AND application_name='qx09_worker'
-          AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
-    )
-    .fetch_one(&mut *lock)
-    .await
-    .unwrap();
-    assert!(waiting && restarted.try_wait().unwrap().is_none());
+    // Under contention the worker releases its transaction, sleeps and
+    // tries again. Observe a completed rollback and no SQL lock waiter
+    // while this session still owns the issuer's advisory lock.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let (released, waiting): (bool, bool) = sqlx::query_as(
+                "SELECT coalesce(bool_or(state='idle' AND xact_start IS NULL
+                   AND query ILIKE 'ROLLBACK%'),false),
+                   coalesce(bool_or(wait_event_type='Lock' AND wait_event='advisory'),false)
+                 FROM pg_stat_activity WHERE datname=current_database()
+                   AND application_name='qx09_worker'",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap();
+            assert!(!waiting && restarted.try_wait().unwrap().is_none());
+            if released { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
     unchanged().await;
     lock.rollback().await.unwrap();
 

@@ -44,8 +44,10 @@ class LabPath(PurePosixPath):
 
 
 class MmapTest(unittest.TestCase):
-    def launch(self, mode, role="worker", error=None, wake=None, prepare=None):
+    def launch(self, mode, role="worker", error=None, wake=None, prepare=None, fault=None):
         host = {THRESHOLD: "1", "GLIBC_TUNABLES": "ignored", "MALLOC_ARENA_MAX": "1"}
+        if fault is not None:
+            host["BILLING_LAB_WORKER_FAULT"] = fault
         if prepare is not None:
             host["BILLING_LAB_PREPARE"] = prepare
         if wake is not None:
@@ -73,7 +75,9 @@ class MmapTest(unittest.TestCase):
                 return seed.call_args.kwargs["env"]
             runpy.run_path(script)
             execute.assert_called_once()
-            return execute.call_args.args[2]
+            binary, args, config = execute.call_args.args
+            self.assertEqual((binary, args), ("/usr/local/bin/billing", ["billing", role]))
+            return config
 
     def test_worker_opt_in_and_reversal(self):
         baseline = self.launch(None)
@@ -107,6 +111,34 @@ class MmapTest(unittest.TestCase):
                 with self.subTest(role=role, mode=mode):
                     self.launch(mode, role, "LAB_MMAP_CONFIG")
 
+    def test_only_standalone_can_request_the_lab_signal(self):
+        for role in ("api", "worker"):
+            self.launch(None, role, "LAB_FAULT_CONFIG", fault="usr1")
+        for invalid in ("", "on", "SIGUSR1"):
+            self.launch(None, "standalone", "LAB_FAULT_CONFIG", fault=invalid)
+        self.assertEqual(self.launch(None)["BILLING_LAB_HEALTH"], "1")
+
+    def test_compose_standard_has_one_consumer(self):
+        for fault in ("off", "usr1"):
+            env = dict(os.environ, COMPOSE_DISABLE_ENV_FILE="1", BILLING_LAB_WORKER_FAULT=fault)
+            config = subprocess.check_output(
+                ["docker", "compose", "-f", "compose.yaml", "-f", "compose.standalone.yaml",
+                 "config", "--format", "json"], cwd=ROOT, env=env,
+            )
+            services = json.loads(config)["services"]
+            app = services["billing-api"]
+            self.assertEqual(services["worker"]["scale"], 0)
+            self.assertEqual(app["command"], ["standalone"])
+            self.assertEqual(app["healthcheck"]["test"][-1], "standalone")
+            self.assertEqual(app["image"], services["worker"]["image"])
+            self.assertEqual(app["environment"]["BILLING_LAB_WORKER_FAULT"], fault)
+            self.assertEqual(list(services["nginx"]["depends_on"]), ["billing-api"])
+            self.assertEqual(app["networks"], services["worker"]["networks"])
+            self.assertNotIn("ports", app)
+            for name, service in services.items():
+                if name != "billing-api":
+                    self.assertNotIn("BILLING_LAB_WORKER_FAULT", service.get("environment", {}))
+
     def test_init_unchanged(self):
         self.assertEqual(self.launch(None, "init"), self.launch("128k", "init"))
 
@@ -132,6 +164,7 @@ class MmapTest(unittest.TestCase):
             for name, service in json.loads(config)["services"].items():
                 variables = service.get("environment", {})
                 self.assertNotIn(THRESHOLD, variables)
+                self.assertNotIn("BILLING_LAB_WORKER_FAULT", variables)
                 if name == "billing-api":
                     self.assertEqual(variables["BILLING_LAB_PREPARE"], "atomic" if prepare is None else prepare)
                 else:

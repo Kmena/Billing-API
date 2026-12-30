@@ -270,7 +270,7 @@ pub async fn create(
         }
     }
     let explicit = !invoice && order.get("adjustment").is_some();
-    if !invoice && std::env::var("BILLING_PROCESS").as_deref() == Ok("api") {
+    if !invoice && crate::runtime::writing_api() {
         require(explicit, "ADJUSTMENT_REQUIRED")?;
     }
     if explicit {

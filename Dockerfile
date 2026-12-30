@@ -32,15 +32,17 @@ RUN case "$LAB_PROFILE" in \
     && CARGO_PROFILE_DEV_DEBUG=0 cargo build --profile "$LAB_PROFILE" --offline --locked --features lab \
         --bins --example vt04_seed --example lab_m2m \
     && mkdir -p /out \
-    && cp "target/$artifacts/billing-read" "target/$artifacts/billing-worker" \
-        "target/$artifacts/examples/vt04_seed" "target/$artifacts/examples/lab_m2m" /out/
+    && cp "target/$artifacts/billing" \
+        "target/$artifacts/examples/vt04_seed" "target/$artifacts/examples/lab_m2m" /out/ \
+    && ln -s billing /out/billing-read \
+    && ln -s billing /out/billing-worker
 
 FROM toolchain AS lab
 ARG LAB_PROFILE=release
 LABEL io.qubix.billing.lab-profile="$LAB_PROFILE"
 COPY --from=lab-build /out/ /usr/local/bin/
 USER 10001:10001
-CMD ["billing-read"]
+CMD ["billing"]
 
 FROM source AS qa
 RUN /usr/bin/python3 -IB tests/cl03_xsd.py

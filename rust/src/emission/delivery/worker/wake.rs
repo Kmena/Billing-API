@@ -16,15 +16,19 @@ fn events(value: Option<&str>) -> Result<bool> {
     }
 }
 
-pub(super) async fn run(
-    pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid,
-) -> Result<()> {
+pub(super) fn configured() -> Result<bool> {
     let mode = env::var_os("BILLING_WORKER_WAKE");
-    let event_mode = events(mode.as_ref().map(|v| v.to_str().ok_or_else(blocked)).transpose()?)?;
+    events(mode.as_ref().map(|v| v.to_str().ok_or_else(blocked)).transpose()?)
+}
+
+pub(super) async fn run(
+    pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, control: &mut Control,
+) -> Result<()> {
+    let event_mode = configured()?;
     let health = format!("billing_sandbox_{}", company.simple());
     let (tx, mut notices) = watch::channel(());
     if !event_mode {
-        return drive(pool, provider, owner, company, &health, None).await;
+        return drive(pool, provider, owner, company, &health, None, control).await;
     }
 
     // No detached tasks. Closing the driver also drops and unlistens the
@@ -35,8 +39,11 @@ pub(super) async fn run(
         result = async {
             // Normally LISTEN is confirmed before the first scan. A listener
             // outage must not stall the queue. Registration always wakes us.
-            let _ = timeout(Duration::from_secs(3), notices.changed()).await;
-            drive(pool, provider, owner, company, &health, Some(notices)).await
+            tokio::select! {
+                _ = control.stopped() => return Ok(()),
+                _ = timeout(Duration::from_secs(3), notices.changed()) => (),
+            }
+            drive(pool, provider, owner, company, &health, Some(notices), control).await
         } => result,
     }
 }
@@ -88,7 +95,7 @@ enum Step {
     Wait(Instant),
 }
 
-async fn step(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, timer: bool) -> Result<Step> {
+async fn step(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, timer: bool, control: &mut Control) -> Result<Step> {
     // A pending receiver journal must recover even if no row is due.
     if enabled() {
         signing::recover_mr(pool, company).await?;
@@ -105,21 +112,24 @@ async fn step(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, ti
             return Ok(Step::Wait(until));
         }
     }
-    if tick(pool, provider, owner, company).await? {
+    if tick(pool, provider, owner, company, control).await? {
         Ok(Step::Worked)
     } else {
         Ok(Step::Empty)
     }
 }
 
-async fn pulse(pool: &PgPool, channel: &str, instance: &str, next: &mut Instant) {
+async fn pulse(pool: &PgPool, channel: &str, instance: &str, next: &mut Instant, control: &Control) {
     if Instant::now() >= *next {
         let signal = sqlx::query("SELECT pg_notify($1,$2)")
             .bind(channel)
             .bind(instance)
             .execute(pool);
         if !matches!(timeout(Duration::from_millis(500), signal).await, Ok(Ok(_))) {
+            control.unavailable();
             eprintln!("worker: health signal unavailable");
+        } else {
+            control.pulse(instance);
         }
         *next = Instant::now() + PULSE;
     }
@@ -153,7 +163,7 @@ async fn wait_for_work(
 
 async fn drive(
     pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, health: &str,
-    mut notices: Option<watch::Receiver<()>>,
+    mut notices: Option<watch::Receiver<()>>, control: &mut Control,
 ) -> Result<()> {
     // Separate public process identity. No lease owner on the wire.
     let instance = Uuid::new_v4().to_string();
@@ -161,25 +171,28 @@ async fn drive(
     let mut first = true;
     let mut retry = 100;
     loop {
+        if control.stopping() { return Ok(()); }
         // Arm *before* the snapshot. A commit during or after the read
         // remains visible to changed(), even if it precedes the await.
         if let Some(rx) = &mut notices {
             rx.borrow_and_update();
         }
         // Keep the first admission lock as the health observer's start fence.
-        let state = match step(pool, provider, owner, company, notices.is_some() && !first).await {
+        let state = match step(pool, provider, owner, company, notices.is_some() && !first, control).await {
             Ok(step) => step,
             Err(e) => {
+                control.unavailable();
                 eprintln!("worker: {}", e.code);
                 sleep(Duration::from_millis(500)).await;
                 continue;
             }
         };
+        if control.stopping() { return Ok(()); }
         first = false;
         // No independent "healthy" task while an operation is blocked,
         // failing, or waiting on its first admission lock.
         if !matches!(state, Step::Wait(_)) {
-            pulse(pool, health, &instance, &mut next).await;
+            pulse(pool, health, &instance, &mut next, control).await;
         }
         match state {
             Step::Worked => retry = 100,
@@ -193,8 +206,13 @@ async fn drive(
             Step::Wait(until) => {
                 retry = 100;
                 let rx = notices.as_mut().ok_or_else(blocked)?;
-                while !wait_for_work(rx, until, next).await? {
-                    let signal = pulse(pool, health, &instance, &mut next);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = control.stopped() => return Ok(()),
+                        result = wait_for_work(rx, until, next) => if result? { break; },
+                    }
+                    let signal = pulse(pool, health, &instance, &mut next, control);
                     if tokio::time::timeout_at(until, signal).await.is_err() {
                         break;
                     }

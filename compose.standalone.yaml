@@ -1,0 +1,16 @@
+# Overlay for Standard. Keep the existing API service name for Nginx.
+# Stop and drain the separate worker before switching an existing installation.
+services:
+  billing-api:
+    command: ["standalone"]
+    environment:
+      BILLING_WORKER_WAKE: "${BILLING_WORKER_WAKE-events}"
+      BILLING_LAB_WORKER_FAULT: "${BILLING_LAB_WORKER_FAULT-off}"
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3", "-IB", "/lab/check.py", "standalone"]
+  worker:
+    scale: 0
+  nginx:
+    depends_on: !override
+      billing-api:
+        condition: service_healthy

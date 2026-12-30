@@ -92,8 +92,18 @@ if role == "init":
     (base / "seed.json").unlink(missing_ok=True)
     sys.exit(0)
 
-binary = {"api": "billing-read", "worker": "billing-worker"}[role]
-if role == "worker":
+if role not in ("api", "worker", "standalone"):
+    sys.exit("LAB_PROCESS_CONFIG")
+if role == "standalone":
+    fault = os.environ.get("BILLING_LAB_WORKER_FAULT", "off")
+    if fault not in ("off", "usr1"):
+        sys.exit("LAB_FAULT_CONFIG")
+    if fault == "usr1":
+        env["BILLING_LAB_WORKER_FAULT"] = fault
+elif "BILLING_LAB_WORKER_FAULT" in os.environ:
+    sys.exit("LAB_FAULT_CONFIG")
+if role in ("worker", "standalone"):
+    env["BILLING_LAB_HEALTH"] = "1"
     wake = os.environ.get("BILLING_WORKER_WAKE", "events")
     if wake not in ("events", "poll"):
         sys.exit("LAB_WORKER_WAKE_CONFIG")
@@ -105,7 +115,7 @@ if mode == "128k":
     env["MALLOC_MMAP_THRESHOLD_"] = "131072"
 elif mode != "default":
     sys.exit("LAB_MMAP_CONFIG")
-if role == "api":
+if role in ("api", "standalone"):
     prepare = os.environ.get("BILLING_LAB_PREPARE", "atomic")
     if prepare not in ("atomic", "split"):
         sys.exit("LAB_PREPARE_CONFIG")
@@ -125,4 +135,4 @@ env["BILLING_PROCESS"] = role
 # libcurl uses the system trust path. This mount is private tmpfs and
 # contains only the public certificate of this installation's simulator.
 Path("/etc/ssl/certs/ca-certificates.crt").write_bytes((base / "ca.pem").read_bytes())
-os.execve("/usr/local/bin/" + binary, [binary], env)
+os.execve("/usr/local/bin/billing", ["billing", role], env)

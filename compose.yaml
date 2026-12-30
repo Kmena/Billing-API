@@ -36,6 +36,7 @@ x-api-volumes: &api-volumes
 
 x-server: &server
   <<: *lab
+  stop_grace_period: 150s
   volumes: *api-volumes
   working_dir: /src
   environment:
