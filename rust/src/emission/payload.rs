@@ -168,9 +168,8 @@ fn dates(field: &str, value: &mut Value) -> Result<()> {
             }
         }
         Value::String(date)
-            if ["date", "at"]
-                .iter()
-                .any(|s| field.to_ascii_lowercase().ends_with(s))
+            if (field.as_bytes().last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"date"))
+                || field.as_bytes().last_chunk::<2>().is_some_and(|s| s.eq_ignore_ascii_case(b"at")))
                 && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() =>
         {
             *date = DateTime::parse_from_rfc3339(date)
@@ -521,6 +520,20 @@ pub(super) fn calculate(lines: &Value, invoice: bool, snapshot: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_keep_ascii_suffix_semantics_and_first_error_order() {
+        let mut receiver = json!({
+            "nested":[{"próximaDaTe":"2026-12-24T19:20:01.1234-06:00","AT":"2026-12-24"}],
+            "x":"unchanged", "中文":"unchanged", "createdＡＴ":"unchanged",
+            "invalidAt":"not a date", "laterDate":"2026-12-23T00:00:00Z"
+        });
+        let error = dates("receiver", &mut receiver).unwrap_err();
+        assert_eq!(error.code, "FISCAL_PAYLOAD_EVIDENCE_INVALID");
+        assert_eq!(receiver["nested"][0]["próximaDaTe"], "2026-12-25T01:20:01.123Z");
+        assert_eq!(receiver["nested"][0]["AT"], "2026-12-24");
+        assert_eq!(receiver["laterDate"], "2026-12-23T00:00:00Z");
+    }
     #[test]
     fn ticket_dto_retains_structurally_valid_point_for_identity_comparison() {
         let tenant = Uuid::new_v4();
