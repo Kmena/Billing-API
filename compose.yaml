@@ -133,6 +133,9 @@ services:
 
   worker:
     <<: *server
+    environment:
+      BILLING_LAB_MMAP: "${BILLING_LAB_MMAP-default}"
+      BILLING_WORKER_WAKE: "${BILLING_WORKER_WAKE-events}"
     command: ["worker"]
     healthcheck:
       test: ["CMD", "/usr/bin/python3", "-IB", "/lab/check.py", "worker"]

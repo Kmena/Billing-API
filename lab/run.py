@@ -93,6 +93,11 @@ if role == "init":
     sys.exit(0)
 
 binary = {"api": "billing-read", "worker": "billing-worker"}[role]
+if role == "worker":
+    wake = os.environ.get("BILLING_WORKER_WAKE", "events")
+    if wake not in ("events", "poll"):
+        sys.exit("LAB_WORKER_WAKE_CONFIG")
+    env["BILLING_WORKER_WAKE"] = wake
 # Pass just the fixed glibc option to Rust. Never forward allocator settings
 # from the host, and leave initialization and signer self-checks unchanged.
 mode = os.environ.get("BILLING_LAB_MMAP", "default")

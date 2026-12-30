@@ -18,37 +18,19 @@ pub async fn run(pool: PgPool) -> Result<()> {
     if !permitted(company) {
         return Err(blocked());
     }
-    // Never expose the lease owner. The observer connects to this database
-    // and listens for a fresh signal from this SANDBOX partition.
-    let channel = format!("billing_sandbox_{}", company.simple());
-    let instance = Uuid::new_v4().to_string();
-    let mut next_signal = Instant::now();
-    loop {
-        let busy = match tick(&pool, &provider, owner, company).await {
-            Ok(busy) => busy,
-            Err(e) => {
-                eprintln!("worker: {}", e.code);
-                sleep(Duration::from_millis(500)).await;
-                continue;
-            }
-        };
-        // Only a completed poll (including an empty one) can signal.
-        // This runs outside fiscal transactions and cannot retry a job.
-        if Instant::now() >= next_signal {
-            let pulse = sqlx::query("SELECT pg_notify($1,$2)")
-                .bind(&channel)
-                .bind(&instance)
-                .execute(&pool);
-            if !matches!(timeout(Duration::from_millis(500), pulse).await, Ok(Ok(_))) {
-                eprintln!("worker: health signal unavailable");
-            }
-            next_signal = Instant::now() + Duration::from_secs(1);
-        }
-        if !busy {
-            sleep(Duration::from_millis(100)).await;
-        }
-    }
+    wake::run(&pool, &provider, owner, company).await
 }
+
+mod wake;
+
+// Both queries use the same visibility and capacity predicates. Only the
+// claim locks rows, always after the issuer's admission lock.
+const CLAIM: &str = concat!(
+    include_str!("claim.sql"), "\n",
+    include_str!("eligible.sql"), "\n",
+    include_str!("reserve.sql"),
+);
+const DEADLINE: &str = concat!(include_str!("deadline.sql"), "\n", include_str!("eligible.sql"));
 
 pub(super) struct Job {
     pub id: Uuid,
@@ -382,9 +364,6 @@ fn t09_only_preparation_has_a_longer_slot() {
 }
 
 async fn tick(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid) -> Result<bool> {
-    if enabled() {
-        signing::recover_mr(pool, company).await?;
-    }
     let mut tx = pool.begin().await?;
     // Serialize admission for one issuer only. A fresh snapshot after acquiring
     // the lock makes the concurrency limit effective even for two processes.
@@ -392,7 +371,7 @@ async fn tick(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid) ->
         .bind(company.to_string())
         .execute(&mut *tx)
         .await?;
-    let Some(row) = sqlx::query(include_str!("claim.sql"))
+    let Some(row) = sqlx::query(CLAIM)
         .bind(company)
         .bind(route().ok_or_else(blocked)?)
         .bind(approved_order())

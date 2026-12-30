@@ -106,7 +106,11 @@ La secuencia cubre FE, TE y notas sobre FE. **Mensaje receptor** sigue otra entr
 
 ## 4. PostgreSQL, objetos y cola persistente
 
-[Esquema inicial](../rust/bootstrap/baseline.sql) y [nueve migraciones](../rust/migrations/) · 0401–0403, 0601 y 0701–0705. Preservar [atributos de Git](../.gitattributes) y bytes de las migraciones. SQLx registra sumas de verificación. Antes de actualizar una instalación, identificar su versión y conciliar reservas, series y trabajos. El esquema base se instala únicamente sobre una base vacía.
+[Esquema inicial](../rust/bootstrap/baseline.sql) y [diez migraciones](../rust/migrations/) · 0401–0403, 0601 y 0701–0706. Preservar [atributos de Git](../.gitattributes) y bytes de las migraciones. SQLx registra sumas de verificación. Antes de actualizar una instalación, identificar su versión y conciliar reservas, series y trabajos. El esquema base se instala únicamente sobre una base vacía.
+
+El [planificador](../rust/src/emission/delivery/worker/wake.rs) usa `BILLING_WORKER_WAKE=events` de forma predeterminada. La [migración 0706](../rust/migrations/0706_worker_wake.sql) anuncia los cambios confirmados de `fiscal_jobs` por el canal común `billing_work_changed` con carga vacía. Una conexión del pool escucha los avisos. El worker calcula la siguiente fecha con el reloj de PostgreSQL y revisa la cola al reconectar o tras esperar hasta ocho segundos con fecha conocida o diez con cola confirmada vacía. Cada reserva sigue requiriendo autorización, cupo y bloqueo en la base.
+
+Para revertir la espera por eventos en LAB, definir `BILLING_WORKER_WAKE=poll` y recrear únicamente el worker. Este modo vuelve a consultar cada 100 ms de inactividad. Conservar la migración y los volúmenes. Para reactivar los eventos, restablecer `events` y recrear el worker. Los demás valores, incluido el vacío, impiden iniciar el proceso.
 
 | Datos | Dónde viven |
 |---|---|
@@ -179,7 +183,7 @@ Los nombres de variables describen el contrato de proceso. Proporcionar las refe
 |---|---|
 | `GET /health/live` | Disponible en la API de escritura. Informa de vida del proceso. |
 | `GET /health/ready` | Comprobar `details.database.status == "up"`. El contrato puede devolver HTTP 200 con `down`. |
-| Worker activo | El [worker](../rust/src/emission/delivery/worker.rs) emite `pg_notify` en `billing_sandbox_<UUID de empresa sin guiones>` después de un ciclo válido, incluso sin trabajo. Comparar pulsos recientes, edad de cola y conexión a la base. |
+| Worker activo | El [worker](../rust/src/emission/delivery/worker.rs) emite `pg_notify` en `billing_sandbox_<UUID de empresa sin guiones>` tras la primera consulta con bloqueo y cada dos segundos durante la espera normal, incluso sin trabajo. Comparar pulsos recientes, edad de cola y conexión a la base. |
 | 202 sin avance | Revisar el estado por API, permiso y ventana, empresa, perfil de transporte, fase, vencimiento y último intento. Si ya hubo reserva de envío, conservarla. Una nueva ventana de solo consulta debe corresponder al mismo expediente. |
 | Revisión manual | Comprobar evidencia, propietario y motivo autorizado antes de solicitar conciliación. Nunca editar el estado ni insertar otro trabajo para forzar aceptación. |
 | Reinicio o restauración | Congelar la admisión. Verificar base, objetos, claves, huellas, reservas y máximos de serie. Reanudar con un solo propietario por trabajo y conciliar el resultado incierto antes de cualquier otra decisión. |
