@@ -36,6 +36,7 @@ pub(crate) struct Resolution {
     pub version: i64,
     revisions: Value,
     read_only: bool,
+    worker: bool,
 }
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -44,14 +45,42 @@ async fn snapshot(
     tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
     read_only: bool,
 ) -> Result<Resolution, Denied> {
+    actor_snapshot(tx,proof.id(),target,point,read_only,false).await
+}
+
+// Only a durable v2 submission, never caller-provided header fields. Check
+// the actor-to-job link independently before resolving its locked grant.
+pub(crate) async fn worker_scope(
+    tx:&mut Tx<'_>, job:Uuid, actor:Uuid, target:Target, point:&str,
+) -> Result<Resolution,Denied> {
+    if !enabled() || !matches!(target.environment,Environment::Sandbox)
+        || env::var("BILLING_PROCESS").as_deref()!=Ok("worker") { return Err(deny()); }
+    let linked:bool=sqlx::query_scalar("SELECT EXISTS(
+        SELECT FROM fiscal_jobs j JOIN fiscal_tls_orders o ON o.job_id=j.id
+        JOIN billing_lab_grants g ON g.actor=j.actor_id AND g.company_id=o.company_id
+          AND g.tenant_id=o.tenant_id AND g.association_id=o.association_id
+        JOIN api_keys k ON k.id=g.actor AND k.tenant_id=g.tenant_id
+        WHERE j.id=$1 AND j.actor_id=$2 AND o.company_id=$3 AND o.route='SIMULATOR_TLS'
+          AND j.policy->>'transport'='SIMULATOR_TLS' AND o.document_id IS NOT NULL
+          AND j.submission_id IS NOT NULL AND j.receiver_message_id IS NULL AND j.result IS NULL
+          AND 'transport'=ANY(g.operations) AND 'emit'=ANY(g.operations)
+          AND 'read_own'=ANY(g.operations) AND 'invoices:read'=ANY(k.scopes))")
+        .bind(job).bind(actor).bind(target.company).fetch_one(&mut **tx).await?;
+    if !linked {return Err(deny());}
+    actor_snapshot(tx,actor,target,Some(point),false,true).await
+}
+
+async fn actor_snapshot(
+    tx:&mut Tx<'_>, actor:Uuid, target:Target, point:Option<&str>, read_only:bool,worker:bool,
+) -> Result<Resolution,Denied> {
     let rows = sqlx::query_as::<_, (Uuid,Uuid,Uuid,Uuid,i64,Value)>(include_str!("invoice_lab.sql"))
-        .bind(proof.id()).bind(target.company).bind(point)
+        .bind(actor).bind(target.company).bind(point)
         .bind(if read_only { Operation::ReadInvoiceIdentity.policy().1 } else { Operation::Invoice.policy().1 })
         .bind(read_only)
         .fetch_all(&mut **tx).await?;
     let [row] = rows.as_slice() else { return Err(deny()); };
     Ok(Resolution {
-        actor: proof.id(), company: target.company, tenant: row.0, read_only,
+        actor, company: target.company, tenant: row.0, read_only, worker,
         consumer: row.1, association: row.2, point: row.3, version: row.4, revisions: row.5.clone(),
     })
 }

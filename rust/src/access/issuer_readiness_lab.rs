@@ -98,6 +98,27 @@ pub(crate) async fn for_signer(scope:&Resolution, fp:&str) -> Option<(String,Str
     }).await.ok().flatten()
 }
 
+// One isolated fixture read per action. Never populate process-wide
+// environment variables, copy certificate material to the caller or log it.
+pub(crate) async fn delivery_packet(scope:&Resolution,reference:&str,fp:&str) -> Option<String> {
+    if !enabled() || scope.read_only || !scope.worker { return None; }
+    let (tenant,company)=(scope.tenant,scope.company);
+    let reference=reference.to_owned();
+    let cert=format!("fiscal-certs/{company}/sandbox/cert-{fp}");
+    tokio::task::spawn_blocking(move || {
+        let (checked,bytes)=checked_packet(tenant,company)?;
+        if !checked.available(SecretKind::Hacienda,&reference)
+            || !checked.available(SecretKind::Certificate,&cert) { return None; }
+        let data:Value=serde_json::from_slice(&bytes).ok()?;
+        let value=data["env"][&reference].as_str()?;
+        let account:Value=serde_json::from_str(value).ok()?;
+        let number=account["username"].as_str()?.strip_prefix("synthetic")?.strip_suffix("@ba01.invalid")?;
+        if number.is_empty() || number.len()>6 || number.starts_with('0')
+            || !number.bytes().all(|v|v.is_ascii_digit()) {return None;}
+        Some(value.to_owned())
+    }).await.ok().flatten()
+}
+
 pub(crate) async fn check(scope:&Resolution) -> Readiness {
     if !enabled() { return Readiness::default(); }
     let (tenant,company)=(scope.tenant,scope.company);

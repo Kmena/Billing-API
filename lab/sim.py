@@ -68,21 +68,28 @@ class Server(BaseHTTPRequestHandler):
         row=dict(at=stamp(),action=action,ref=hashval(clave.encode())[:12] if clave else None,**kw)
         db.execute('insert into events values (?)',(json.dumps(row),))
         db.commit()
-    def authorized(self):return self.headers.get('Authorization','') in tokens
+    def authorized(self,key=None):
+        header=self.headers.get('Authorization','')
+        return scope.bound(header,key) if scope is not None else header in tokens
     def do_POST(self):
         size=int(self.headers.get('Content-Length','0'))
         if size<1 or size>2000000:return self.send_result(400)
         body=self.rfile.read(size)
         if self.path=='/auth/realms/rut-stag/protocol/openid-connect/token':
-            if parse_qs(body.decode())!={k:[v] for k,v in auth.items()}:return self.send_result(403)
-            token=secrets.token_hex(24)
-            tokens.add('Bearer '+token)
+            if scope is not None:
+                token=scope.issue(parse_qs(body.decode(),keep_blank_values=True))
+                if not token:return self.send_result(403)
+            else:
+                if parse_qs(body.decode())!={k:[v] for k,v in auth.items()}:return self.send_result(403)
+                token=secrets.token_hex(24)
+                tokens.add('Bearer '+token)
             self.event('OAUTH')
             return self.send_result(200,dict(access_token=token,token_type='Bearer',expires_in=299))
         if self.path!=PATH:return self.send_result(404)
         if not self.authorized():return self.send_result(401)
         packet=json.loads(body)
         key=packet['clave']
+        if scope is not None and not self.authorized(key):return self.send_result(403)
         assert re.fullmatch(r'506[0-9]{47}',key)
         raw=base64.b64decode(packet['comprobanteXml'],validate=True)
         fe=payload(raw)
@@ -108,7 +115,12 @@ class Server(BaseHTTPRequestHandler):
             item=fe.find('{*}'+part+'/{*}Identificacion')
             assert packet[part.lower()]==dict(numeroIdentificacion=item.findtext('{*}Numero'),tipoIdentificacion=item.findtext('{*}Tipo'))
         sig,=fe.findall(DS+'Signature')
-        cert=Path('issuer.der').read_bytes()
+        if scope is not None:
+            if kind!='FacturaElectronica':return self.send_result(403)
+            cert=scope.certificate(self.headers['Authorization'],key,packet['emisor']['numeroIdentificacion'])
+            if cert is None:return self.send_result(403)
+        else:
+            cert=Path('issuer.der').read_bytes()
         assert base64.b64decode(sig.findtext('.//'+DS+'X509Certificate'))==cert
         ctx=xmlsec.SignatureContext()
         ctx.register_id(sig.find('.//'+XA+'SignedProperties'),'Id')
@@ -127,6 +139,7 @@ class Server(BaseHTTPRequestHandler):
         if not self.authorized():return self.send_result(401)
         key=self.path.removeprefix(PATH+'/')
         if not re.fullmatch(r'506[0-9]{47}',key):return self.send_result(404)
+        if scope is not None and not self.authorized(key):return self.send_result(403)
         row=db.execute('select received,n,xml from docs where k=?',(key,)).fetchone()
         if not row:
             self.event('ABSENT',key)
@@ -144,7 +157,13 @@ if __name__=='__main__':
     os.umask(0o077)
     os.chdir('/mock')
     tokens=set()
-    auth=dict(**json.loads(Path('auth.json').read_text()),client_id='api-stag',grant_type='password')
+    scope=None
+    if 'BILLING_LAB_SCOPE' in os.environ:
+        if os.environ['BILLING_LAB_SCOPE']!='ba01-scope' or not __debug__:raise SystemExit('LAB_SCOPE_CONFIG')
+        import runpy
+        scope=runpy.run_path('/lab/scope_sim.py')['Scope']()
+    else:
+        auth=dict(**json.loads(Path('auth.json').read_text()),client_id='api-stag',grant_type='password')
     db=sqlite3.connect('events.db')
     db.execute('create table if not exists events (data text)')
     db.execute('create table if not exists signed (k text primary key,body blob)')

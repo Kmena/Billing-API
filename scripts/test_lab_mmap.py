@@ -90,14 +90,20 @@ class MmapTest(unittest.TestCase):
         self.assertEqual(self.launch("128k"), {**baseline, THRESHOLD: "131072"})
         self.assertEqual(self.launch("default"), baseline)
 
-    def test_invoice_scope_is_explicit_and_api_only(self):
+    def test_invoice_scope_is_explicit_on_separate_api_and_worker_only(self):
         name = "BILLING_LAB_SCOPE"
         self.assertNotIn(name, self.launch(None))
         self.assertNotIn(name, self.launch(None, "init", scope="ba01-scope"))
-        for role in ("worker", "standalone"):
-            self.launch(None, role, "LAB_SCOPE_CONFIG", scope="ba01-scope")
+        self.launch(None, "standalone", "LAB_SCOPE_CONFIG", scope="ba01-scope")
+        worker = self.launch(None, "worker", scope="ba01-scope")
+        self.assertEqual(worker[name], "ba01-scope")
+        self.assertEqual(worker["BILLING_TRANSPORT"], "SIMULATOR_TLS")
+        self.assertEqual(worker["USE_REAL_HACIENDA"], "false")
+        self.assertEqual(worker["BILLING_WORKER_WAKE"], "events")
+        self.launch(None, "worker", "LAB_WORKER_WAKE_CONFIG", scope="ba01-scope", wake="poll")
         for malformed in ("", "on", "BA01-SCOPE", "ba01-scope "):
-            self.launch(None, "api", "LAB_SCOPE_CONFIG", scope=malformed)
+            for role in ("api", "worker"):
+                self.launch(None, role, "LAB_SCOPE_CONFIG", scope=malformed)
         self.assertNotIn(name, self.launch(None))
 
     def test_wake_selector_is_strict_and_worker_only(self):

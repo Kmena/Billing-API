@@ -95,7 +95,7 @@ if role == "init":
 if role not in ("api", "worker", "standalone"):
     sys.exit("LAB_PROCESS_CONFIG")
 if "BILLING_LAB_SCOPE" in os.environ:
-    if role != "api" or os.environ["BILLING_LAB_SCOPE"] != "ba01-scope":
+    if role not in ("api","worker") or os.environ["BILLING_LAB_SCOPE"] != "ba01-scope":
         sys.exit("LAB_SCOPE_CONFIG")
     env["BILLING_LAB_SCOPE"] = "ba01-scope"
 if role == "standalone":
@@ -109,7 +109,7 @@ elif "BILLING_LAB_WORKER_FAULT" in os.environ:
 if role in ("worker", "standalone"):
     env["BILLING_LAB_HEALTH"] = "1"
     wake = os.environ.get("BILLING_WORKER_WAKE", "events")
-    if wake not in ("events", "poll"):
+    if wake not in ("events", "poll") or ("BILLING_LAB_SCOPE" in env and wake != "events"):
         sys.exit("LAB_WORKER_WAKE_CONFIG")
     env["BILLING_WORKER_WAKE"] = wake
 # Pass just the fixed glibc option to Rust. Never forward allocator settings
@@ -128,13 +128,16 @@ if role in ("api", "standalone"):
         check_signer()
     except Exception:
         sys.exit("LAB_SIGNER_SELF_CHECK_FAILED")
-app_data = json.loads(app.read_bytes())
-if app_data["companyId"] != company:
-    sys.exit("LAB_COMPANY_MISMATCH")
-for key, value in app_data["env"].items():
-    if not key.startswith((f"hacienda-conn/{company}/", f"fiscal-certs/{company}/")):
-        sys.exit("LAB_REFERENCE")
-    env[key] = value
+# The scoped worker resolves each synthetic issuer under the job locks.
+# The ordinary issuer ID remains only as the existing health channel.
+if not (role == "worker" and "BILLING_LAB_SCOPE" in env):
+    app_data = json.loads(app.read_bytes())
+    if app_data["companyId"] != company:
+        sys.exit("LAB_COMPANY_MISMATCH")
+    for key, value in app_data["env"].items():
+        if not key.startswith((f"hacienda-conn/{company}/", f"fiscal-certs/{company}/")):
+            sys.exit("LAB_REFERENCE")
+        env[key] = value
 env["BILLING_PROCESS"] = role
 # libcurl uses the system trust path. This mount is private tmpfs and
 # contains only the public certificate of this installation's simulator.

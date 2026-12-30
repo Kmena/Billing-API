@@ -95,7 +95,23 @@ enum Step {
     Wait(Instant),
 }
 
-async fn step(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, timer: bool, control: &mut Control) -> Result<Step> {
+async fn step(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, timer: bool, control: &mut Control,
+    #[cfg(all(feature="lab",feature="lab-multi"))] cursor:&mut Option<Uuid>,
+) -> Result<Step> {
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    if let Some(last)=cursor {
+        let start=Instant::now();
+        let Some((issuer,ms))=scoped::turn(pool,company,*last).await? else {
+            return Ok(Step::Wait(start+EMPTY_SWEEP));
+        };
+        if let Some(until)=deadline(start,Some(ms)) {return Ok(Step::Wait(until));}
+        // A missed SKIP LOCKED opportunity still advances the in-memory
+        // turn so an unavailable issuer cannot starve the following ones.
+        *last=issuer;
+        return Ok(if tick(pool,provider,owner,issuer,control).await? {
+            Step::Worked
+        } else {Step::Empty});
+    }
     // A pending receiver journal must recover even if no row is due.
     if enabled() {
         signing::recover_mr(pool, company).await?;
@@ -168,6 +184,8 @@ async fn drive(
     // Separate public process identity. No lease owner on the wire.
     let instance = Uuid::new_v4().to_string();
     let mut next = Instant::now();
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    let mut cursor=if scoped::active() {Some(scoped::recover(pool).await?)} else {None};
     let mut first = true;
     let mut retry = 100;
     loop {
@@ -178,7 +196,9 @@ async fn drive(
             rx.borrow_and_update();
         }
         // Keep the first admission lock as the health observer's start fence.
-        let state = match step(pool, provider, owner, company, notices.is_some() && !first, control).await {
+        let state = match step(pool, provider, owner, company, notices.is_some() && !first, control,
+            #[cfg(all(feature="lab",feature="lab-multi"))] &mut cursor,
+        ).await {
             Ok(step) => step,
             Err(e) => {
                 control.unavailable();

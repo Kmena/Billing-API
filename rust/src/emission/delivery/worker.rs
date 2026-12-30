@@ -40,6 +40,17 @@ pub async fn run(pool: PgPool) -> Result<()> {
 }
 
 mod wake;
+#[cfg(all(feature="lab",feature="lab-multi"))]
+mod scoped;
+
+// A legacy request always keeps its original company authorization. A
+// scoped LAB request owns a fresh, locked decision until the last fence.
+enum PhaseDb {
+    Standard(sqlx::pool::PoolConnection<Postgres>),
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    Scope(Transaction<'static,Postgres>, scoped::Approval),
+}
+
 
 // Both queries use the same visibility and capacity predicates. Only the
 // claim locks rows, always after the issuer's admission lock.
@@ -252,6 +263,17 @@ impl Job {
             return Err(blocked());
         }
         let raw=env::var(&reference).map_err(|_|blocked())?;
+        self.execute_ready(PhaseDb::Standard(db),provider,signed,raw).await
+    }
+
+    async fn execute_ready(
+        &self, mut phase_db:PhaseDb, provider:&Provider, signed:signing::Signed, raw:String,
+    )->Result<Outcome> {
+        let mut db:&mut PgConnection=match &mut phase_db {
+            PhaseDb::Standard(db)=>db,
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            PhaseDb::Scope(tx,_)=>tx,
+        };
         let mut body = Value::Null;
         let token = if self.phase == "TOKEN" {
             body = serde_json::from_str(&raw)
@@ -353,9 +375,19 @@ impl Job {
             .bind(self.doc.id).bind(self.doc.target.company).bind(self.doc.tenant).bind(self.actor)
             .bind(&self.clave).bind(&self.sequence).bind(&self.policy).bind(peer).bind(&signed.digest)
             .fetch_one(&mut *db).await?;
-        drop(db);
-        if !current || route()!=Some(peer) || !permitted(self.doc.target.company) {
-            return Err(blocked());
+        if !current || route()!=Some(peer) {return Err(blocked());}
+        match phase_db {
+            PhaseDb::Standard(db)=>{
+                drop(db);
+                if !permitted(self.doc.target.company) {return Err(blocked());}
+            }
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            PhaseDb::Scope(mut tx,approval)=>{
+                if peer!="SIMULATOR_TLS" || !secure() || approval!=scoped::approve(&mut tx,self).await? {
+                    return Err(blocked());
+                }
+                tx.commit().await?;
+            }
         }
         if secure() {
             Ok(https::call(provider,self,body,&token,&raw,supplier.as_ref().map_or(signed.bytes.as_slice(),|s|s.as_bytes())).await)
@@ -397,6 +429,8 @@ async fn tick(
         .bind(company.to_string())
         .fetch_one(&mut *candidate)
         .await?;
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        let acquired=acquired && (!scoped::active() || scoped::slot(&mut candidate).await?);
         if acquired { break candidate; }
         candidate.rollback().await?;
         #[cfg(feature = "lab")]
@@ -411,7 +445,10 @@ async fn tick(
     // A fresh statement after acquiring the same issuer lock sees the
     // current admission limits. Keep it through the reservation commit.
     if control.stopping() { return Ok(false); }
-    let Some(row) = sqlx::query(CLAIM)
+    let claim=CLAIM;
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    let claim=if scoped::active() {scoped::CLAIM_V2} else {claim};
+    let Some(row) = sqlx::query(claim)
         .bind(company)
         .bind(route().ok_or_else(blocked)?)
         .bind(approved_order())
@@ -425,6 +462,11 @@ async fn tick(
     let old = row.try_get::<bool, _>("too_old")?;
     let terminal = row.try_get::<bool, _>("terminal")?;
     let mut job = Job::from(row, owner)?;
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    let approval=if scoped::active() {
+        if job.doc.target.company!=company {return Err(blocked());}
+        Some(scoped::approve(&mut tx,&job).await?)
+    } else {None};
     if secure() {
         permit::job(&mut tx,job.id,job.doc.id,job.actor,job.mr()).await?;
     }
@@ -475,7 +517,14 @@ async fn tick(
     if secure() && job.phase=="POST" {
         // Do not consume the reservation if the token was rotated or expired
         // between absence proof and claim. Re-check absence on the new token.
-        let raw=credentials(&mut tx,job.doc).await.ok().and_then(|name|env::var(name).ok());
+        let raw={
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            if let Some(scope)=&approval {Some(scope.material().await?)} else {
+                credentials(&mut tx,job.doc).await.ok().and_then(|name|env::var(name).ok())
+            }
+            #[cfg(not(all(feature="lab",feature="lab-multi")))]
+            credentials(&mut tx,job.doc).await.ok().and_then(|name|env::var(name).ok())
+        };
         if raw.as_deref().and_then(|secret|provider.token(&job,secret)).is_none(){
             sqlx::query("UPDATE fiscal_jobs SET phase='TOKEN',continuation='VALIDATE' WHERE id=$1")
                 .bind(job.id).execute(&mut *tx).await?;
@@ -530,8 +579,24 @@ async fn tick(
         tx.rollback().await?;
         return Ok(false);
     }
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    if let Some(scope)=&approval {
+        if scope!=&scoped::approve(&mut tx,&job).await? {return Err(blocked());}
+    }
     tx.commit().await?;
-    let out = match job.execute(pool, provider).await {
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    let execution=if let Some(scope)=approval {
+        async {
+            let mut phase=pool.begin().await?;
+            let (signed,raw)=scope.verify(&mut phase,&job).await?;
+            job.execute_ready(PhaseDb::Scope(phase,scope),provider,signed,raw).await
+        }.await
+    } else {
+        job.execute(pool,provider).await
+    };
+    #[cfg(not(all(feature="lab",feature="lab-multi")))]
+    let execution=job.execute(pool,provider).await;
+    let out = match execution {
         // Successful MR preparation has already committed the artifact, attempt,
         // projection and TOKEN transition together. Never complete it twice.
         Ok(out) if job.phase == "PREPARE_MR" && out.code == "SIGNED" => return Ok(true),
