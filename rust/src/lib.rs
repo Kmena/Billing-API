@@ -22,6 +22,8 @@ macro_rules! lab_probe {
 }
 #[cfg(feature="lab-multi")]
 mod activation;
+#[cfg(feature="lab-multi")]
+pub mod admission;
 
 pub mod access;
 pub mod auth;
