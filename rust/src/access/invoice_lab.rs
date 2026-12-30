@@ -53,9 +53,10 @@ async fn snapshot(
 pub(crate) async fn worker_scope(
     tx:&mut Tx<'_>, job:Uuid, actor:Uuid, target:Target, point:&str,
 ) -> Result<Resolution,Denied> {
+lab_span!("scope.worker");
     if !enabled() || !matches!(target.environment,Environment::Sandbox)
         || env::var("BILLING_PROCESS").as_deref()!=Ok("worker") { return Err(deny()); }
-    let linked:bool=sqlx::query_scalar("SELECT EXISTS(
+    let linked:bool=lab_probe!("scope.link",fetch_one, sqlx::query_scalar("SELECT EXISTS(
         SELECT FROM fiscal_jobs j JOIN fiscal_tls_orders o ON o.job_id=j.id
         JOIN billing_lab_grants g ON g.actor=j.actor_id AND g.company_id=o.company_id
           AND g.tenant_id=o.tenant_id AND g.association_id=o.association_id
@@ -65,7 +66,7 @@ pub(crate) async fn worker_scope(
           AND j.submission_id IS NOT NULL AND j.receiver_message_id IS NULL AND j.result IS NULL
           AND 'transport'=ANY(g.operations) AND 'emit'=ANY(g.operations)
           AND 'read_own'=ANY(g.operations) AND 'invoices:read'=ANY(k.scopes))")
-        .bind(job).bind(actor).bind(target.company).fetch_one(&mut **tx).await?;
+        .bind(job).bind(actor).bind(target.company).fetch_one(&mut **tx).await)?;
     if !linked {return Err(deny());}
     actor_snapshot(tx,actor,target,Some(point),false,true).await
 }
@@ -73,11 +74,11 @@ pub(crate) async fn worker_scope(
 async fn actor_snapshot(
     tx:&mut Tx<'_>, actor:Uuid, target:Target, point:Option<&str>, read_only:bool,worker:bool,
 ) -> Result<Resolution,Denied> {
-    let rows = sqlx::query_as::<_, (Uuid,Uuid,Uuid,Uuid,i64,Value)>(include_str!("invoice_lab.sql"))
+    let rows = lab_probe!("scope.actor",fetch_all, sqlx::query_as::<_, (Uuid,Uuid,Uuid,Uuid,i64,Value)>(include_str!("invoice_lab.sql"))
         .bind(actor).bind(target.company).bind(point)
         .bind(if read_only { Operation::ReadInvoiceIdentity.policy().1 } else { Operation::Invoice.policy().1 })
         .bind(read_only)
-        .fetch_all(&mut **tx).await?;
+        .fetch_all(&mut **tx).await)?;
     let [row] = rows.as_slice() else { return Err(deny()); };
     Ok(Resolution {
         actor, company: target.company, tenant: row.0, read_only, worker,
@@ -94,10 +95,11 @@ pub(crate) async fn resolve(
 pub(crate) async fn resolve_for(
     tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>, read_only:bool,
 ) -> Result<Resolution, Denied> {
+lab_span!("scope.resolve");
     if !enabled() || !matches!(target.environment, Environment::Sandbox) { return Err(deny()); }
     // Match v1 lock order. Wait for company/identity changes before taking
     // the grant snapshot. Never convert the V2 proof into a v1 key.
-    let locked = sqlx::query_as::<_, LockedKey>(
+    let locked = lab_probe!("scope.lock_actor",fetch_optional, sqlx::query_as::<_, LockedKey>(
         "SELECT k.id,k.key_prefix,k.key_hash,k.tenant_id,k.environment::text,k.integration_profile,
             k.status<>'ACTIVE' OR k.revoked_at IS NOT NULL,
             coalesce(k.expires_at<=clock_timestamp(),false)
@@ -108,7 +110,7 @@ pub(crate) async fn resolve_for(
            AND k.environment='TEST' AND t.slug IN ('ba08-lab-0','ba08-lab-1')
          FOR UPDATE OF c FOR SHARE OF t,k,a")
         .bind(proof.id()).bind(target.company)
-        .fetch_optional(&mut **tx).await?.ok_or_else(deny)?;
+        .fetch_optional(&mut **tx).await)?.ok_or_else(deny)?;
     proof.recheck(&locked).map_err(|_| deny())?;
     let scope = snapshot(tx, proof, target, point, read_only).await?;
     revalidate(tx, proof, target, point, &scope).await?;
@@ -119,6 +121,7 @@ pub(crate) async fn revalidate(
     tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
     expected: &Resolution,
 ) -> Result<(), Denied> {
+lab_span!("scope.recheck");
     // Fresh statement under the same transaction after any grant/point wait.
     if !enabled() || !matches!(target.environment, Environment::Sandbox)
         || expected != &snapshot(tx,proof,target,point,expected.read_only).await? { return Err(deny()); }

@@ -149,6 +149,7 @@ async fn verify_header<'a>(
     headers: &'a HeaderMap,
     pool: &PgPool,
 ) -> Result<VerifiedRequest<'a>, Failure> {
+lab_span!("m2m");
     let mut keys = headers.get_all("x-api-key").iter();
     let Some(raw) = keys.next().filter(|s| !s.is_empty()) else {
         return Err(unauthorized("UNAUTHORIZED", "Missing X-API-Key header."));
@@ -164,7 +165,7 @@ async fn verify_header<'a>(
         message: "Service unavailable.",
     };
     let (id, hash, revoked, expired, tenant, environment, profile) =
-        sqlx::query_as::<_, (Uuid, String, bool, bool, Uuid, String, Option<String>)>(
+        lab_probe!("pool.key",fetch_optional, sqlx::query_as::<_, (Uuid, String, bool, bool, Uuid, String, Option<String>)>(
         "SELECT id, key_hash, status = 'REVOKED' OR revoked_at IS NOT NULL,
          status = 'EXPIRED' OR coalesce(expires_at <= clock_timestamp(), false),
          tenant_id, environment::text, integration_profile
@@ -172,15 +173,25 @@ async fn verify_header<'a>(
     )
     .bind(prefix)
     .fetch_optional(pool)
-    .await
+    .await)
     .map_err(|_| unauthorized("UNAUTHORIZED", "API key authentication failed."))?
     .ok_or_else(invalid)?;
     active(revoked, expired)?;
     // No database connection is held while queued. The blocking task owns the
     // permit until verification actually ends, even if the client disconnects.
+    #[cfg(feature="lab-multi")]
+    let _permit_probe=crate::activation::enter("m2m.permit");
     let slot = hash_slot().await.ok_or_else(unavailable)?;
+    #[cfg(feature="lab-multi")]
+    drop(_permit_probe);
     let raw = raw.to_owned();
+    #[cfg(feature="lab-multi")]
+    let (task_span,marker)=(crate::activation::enter("argon2.blocking"),crate::activation::Blocking::new());
+    #[cfg(feature="lab-multi")]
+    let started=marker.clone();
     let hash = tokio::task::spawn_blocking(move || {
+        #[cfg(feature="lab-multi")]
+        started.arrived();
         let _slot = slot;
         let phc = PasswordHash::new(&hash).ok()?;
         Argon2::default()
@@ -191,6 +202,8 @@ async fn verify_header<'a>(
     .await
     .map_err(|_| unavailable())?
     .ok_or_else(invalid)?;
+    #[cfg(feature="lab-multi")]
+    marker.began(task_span,"argon2.wait");
     Ok(VerifiedRequest { key: Key { id, hash }, prefix, tenant, environment, profile })
 }
 

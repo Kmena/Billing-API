@@ -136,15 +136,15 @@ async fn admit(
 async fn enqueue(
     db:&mut PgConnection,doc:Document,actor:Uuid,id:Uuid,signed:&signing::Signed,
 ) -> Result<(Uuid,Uuid)> {
-    let sid:Uuid=sqlx::query_scalar("INSERT INTO fiscal_submissions(id,tenant_id,company_id,fiscal_document_id,environment,document_type,
+    let sid:Uuid=lab_probe!("submit.insert_submission",fetch_one, sqlx::query_scalar("INSERT INTO fiscal_submissions(id,tenant_id,company_id,fiscal_document_id,environment,document_type,
         clave,signed_xml_sha256,signed_xml_storage_key,status,next_attempt_at,updated_at)
         SELECT gen_random_uuid(),d.tenant_id,d.company_id,d.id,d.environment,d.type,d.clave,x.signed_xml_sha256,x.signed_xml_storage_key,
         'QUEUED',timezone('UTC',now()),timezone('UTC',now()) FROM fiscal_documents d JOIN fiscal_xml_artifacts x ON x.fiscal_document_id=d.id
         WHERE d.id=$1 AND x.signed_xml_sha256=$2 AND x.signing_certificate_id=$3 AND x.signature_verified_at IS NOT NULL RETURNING id")
-        .bind(doc.id).bind(&signed.digest).bind(signed.certificate).fetch_one(&mut *db).await?;
-    let job:Uuid=sqlx::query_scalar("INSERT INTO fiscal_jobs(id,submission_id,actor_id,phase,correlation_id,policy)
+        .bind(doc.id).bind(&signed.digest).bind(signed.certificate).fetch_one(&mut *db).await)?;
+    let job:Uuid=lab_probe!("submit.insert_job_notify",fetch_one, sqlx::query_scalar("INSERT INTO fiscal_jobs(id,submission_id,actor_id,phase,correlation_id,policy)
         VALUES(gen_random_uuid(),$1,$2,'TOKEN',$3,$4) RETURNING id")
-        .bind(sid).bind(actor).bind(id).bind(policy()?).fetch_one(&mut *db).await?;
+        .bind(sid).bind(actor).bind(id).bind(policy()?).fetch_one(&mut *db).await)?;
     Ok((sid,job))
 }
 

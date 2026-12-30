@@ -100,6 +100,14 @@ if "BILLING_LAB_SCOPE" in os.environ:
     env["BILLING_LAB_SCOPE"] = "ba01-scope"
     if role == "worker" and os.environ.get("BILLING_LAB_SLOT_TRACE") == "1":
         env["BILLING_LAB_SLOT_TRACE"] = "1"
+for name in ("BILLING_LAB_ACT_TRACE", "BILLING_LAB_JOIN_ONE", "BILLING_LAB_API_JOIN_ONE"):
+    if name in os.environ:
+        if "BILLING_LAB_SCOPE" not in env or os.environ[name] != "1":
+            sys.exit("LAB_TRACE_CONFIG")
+        if ((name == "BILLING_LAB_JOIN_ONE" and role != "worker") or
+                (name == "BILLING_LAB_API_JOIN_ONE" and role != "api")):
+            sys.exit("LAB_PLAN_CONFIG")
+        env[name] = "1"
 if role == "standalone":
     fault = os.environ.get("BILLING_LAB_WORKER_FAULT", "off")
     if fault not in ("off", "usr1"):

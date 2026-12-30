@@ -66,12 +66,19 @@ fn retry_delay(reply:&tls::Reply)->i64{
 
 pub(super) async fn call(provider:&Provider,j:&Job,body:Value,token:&str,
     secret:&str,signed:&[u8])->Outcome{
+    lab_span!("dispatch");
     let start=match now(){Ok(t)=>t,Err(_)=>return Outcome::review("ERROR_CLOCK")};
     let lookup=if j.mr() { format!("{}-{}",j.clave,j.sequence) } else { j.clave.clone() };
     let key=lookup.clone();
     let bearer=token.to_owned();
     let phase=j.phase.clone();
+    #[cfg(feature="lab-multi")]
+    let (task_span,marker)=(crate::activation::enter("simulator.blocking"),crate::activation::Blocking::new());
+    #[cfg(feature="lab-multi")]
+    let started=marker.clone();
     let sent=tokio::task::spawn_blocking(move||{
+        #[cfg(feature="lab-multi")]
+        started.arrived();
         let form;
         let bytes;
         let action=match phase.as_str(){
@@ -86,6 +93,8 @@ pub(super) async fn call(provider:&Provider,j:&Job,body:Value,token:&str,
         }
         tls::send(&action)
     }).await;
+    #[cfg(feature="lab-multi")]
+    marker.began(task_span,"simulator.wait");
     let Ok(Ok(reply))=sent else{return j.ambiguous("ERROR_TRANSPORT",0)};
     if reply.curl!=0 || reply.connected_us<=0 || !reply.tls_ok(){return j.ambiguous("ERROR_TRANSPORT",0)}
     let delay=retry_delay(&reply);
@@ -117,7 +126,7 @@ pub(super) async fn call(provider:&Provider,j:&Job,body:Value,token:&str,
             if let Some(xml)=out.xml.as_deref(){
                 let decision=if out.code=="ACCEPTED"{"1"}else{"3"};
                 let verified=match pin(){
-                    Ok(leaf)=>signing::authority(signed,xml,&j.clave,decision,&leaf,j.mr().then_some(j.sequence.as_str())).await.ok()
+                    Ok(leaf)=>lab_probe!("dispatch.authority",op, signing::authority(signed,xml,&j.clave,decision,&leaf,j.mr().then_some(j.sequence.as_str())).await).ok()
                         .map(|warning|(leaf,warning)),
                     Err(_)=>None,
                 };

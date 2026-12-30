@@ -127,6 +127,32 @@ pub(super) struct Server {
     pool: PgPool,
 }
 
+#[cfg(feature="lab-multi")]
+fn api_plan(flag: Option<&str>, role: Option<&str>, writable: bool, scoped: bool)
+    -> Result<bool, &'static str>
+{
+    match flag {
+        None => Ok(false),
+        Some("1") if role==Some("api") && writable && scoped => Ok(true),
+        _ => Err("LAB API required"),
+    }
+}
+
+#[cfg(all(test,feature="lab-multi"))]
+#[test]
+fn api_plan_requires_explicit_scoped_api() {
+    assert_eq!(api_plan(None, None, false, false), Ok(false));
+    for role in [None, Some("api"), Some("worker"), Some("standalone")] {
+        for writable in [false,true] {
+            for scoped in [false,true] {
+                assert_eq!(api_plan(Some("1"),role,writable,scoped).is_ok(),
+                    role==Some("api") && writable && scoped);
+                assert!(api_plan(Some("true"),role,writable,scoped).is_err());
+            }
+        }
+    }
+}
+
 impl Server {
     pub(super) async fn bind(
         url: &str, writable: bool, progress: Arc<Progress>,
@@ -147,8 +173,31 @@ impl Server {
                         .await?;
                     Ok(())
                 })
-            })
-            .connect_lazy(url)
+            });
+        #[cfg(feature="lab-multi")]
+        let pool = if writable {crate::activation::observer(pool)} else {pool};
+        #[cfg(feature="lab-multi")]
+        let pool = if api_plan(
+            super::option("BILLING_LAB_API_JOIN_ONE")?.as_deref(),
+            super::option("BILLING_PROCESS")?.as_deref(),
+            writable, crate::access::invoice_lab::enabled(),
+        )? {
+            // A fixed startup option on this API pool only, including new connections.
+            let config = url.parse::<sqlx::postgres::PgConnectOptions>()
+                .map_err(|_| "Invalid DATABASE_URL")?
+                .options([("join_collapse_limit","1")]);
+            let selected = pool.connect_lazy_with(config);
+            if sqlx::query_scalar::<_,String>("SHOW join_collapse_limit").fetch_one(&selected)
+                .await.ok().as_deref()!=Some("1") {
+                return Err("LAB API planning option rejected");
+            }
+            eprintln!("BA01_PLAN api join_collapse_limit=1");
+            selected
+        } else {
+            pool.connect_lazy(url).map_err(|_| "Invalid DATABASE_URL")?
+        };
+        #[cfg(not(feature="lab-multi"))]
+        let pool = pool.connect_lazy(url)
             .map_err(|_| "Invalid DATABASE_URL")?;
         #[cfg(all(feature="lab",feature="lab-multi"))]
         if std::env::var_os("BILLING_LAB_SCOPE").is_some() {
@@ -183,6 +232,10 @@ impl Server {
                         && path != "/api/v1/hacienda/callback"
                     {
                         return unavailable(&correlation(request.headers()));
+                    }
+                    #[cfg(feature="lab-multi")]
+                    if request.method()==axum::http::Method::POST {
+                        return crate::activation::root("http",next.run(request)).await;
                     }
                     next.run(request).await
                 }

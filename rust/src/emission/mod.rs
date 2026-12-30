@@ -142,29 +142,29 @@ impl Scope<'_> {
             "fiscal_terminals",
             "fiscal_issuance_points",
         ] {
-            sqlx::query(&format!(
+            lab_probe!("allocate.lock",execute, sqlx::query(&format!(
                 "SELECT id FROM {table} WHERE company_id=$1 AND tenant_id=$2 ORDER BY id FOR SHARE"
             ))
             .bind(self.company())
             .bind(self.tenant)
             .execute(&mut *db)
-            .await?;
+            .await)?;
         }
-        let (point,branch,terminal):(Uuid,String,String)=sqlx::query_as(
+        let (point,branch,terminal):(Uuid,String,String)=lab_probe!("allocate.point",fetch_optional, sqlx::query_as(
             "SELECT id,branch_code,terminal_code FROM fiscal_issuance_points
             WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND active
             AND CASE WHEN $4::text IS NULL THEN is_default ELSE branch_code||terminal_code=$4 END ORDER BY id LIMIT 1")
-            .bind(self.tenant).bind(self.company()).bind(self.env()).bind(requested).fetch_optional(&mut *db).await?
+            .bind(self.tenant).bind(self.company()).bind(self.env()).bind(requested).fetch_optional(&mut *db).await)?
             .ok_or_else(|| if ticket { bad("FISCAL_ISSUANCE_POINT_REQUIRED") }
                 else { Denied::new(422,"ISSUANCE_POINT_MISSING") })?;
-        sqlx::query("SELECT set_config('billing.point',$1,true)")
+        lab_probe!("allocate.select",execute, sqlx::query("SELECT set_config('billing.point',$1,true)")
             .bind(point.to_string())
             .execute(&mut *db)
-            .await?;
+            .await)?;
         let table = self.op.sequence_table();
-        let sequence:Option<Uuid>=sqlx::query_scalar(&format!("SELECT id FROM {table} WHERE tenant_id=$1 AND company_id=$2
+        let sequence:Option<Uuid>=lab_probe!("allocate.sequence",fetch_optional, sqlx::query_scalar(&format!("SELECT id FROM {table} WHERE tenant_id=$1 AND company_id=$2
             AND environment::text=$3 AND branch_code=$4 AND terminal_code=$5 AND document_type::text=$6 FOR UPDATE"))
-            .bind(self.tenant).bind(self.company()).bind(self.env()).bind(&branch).bind(&terminal).bind(self.kind()).fetch_optional(&mut *db).await?;
+            .bind(self.tenant).bind(self.company()).bind(self.env()).bind(&branch).bind(&terminal).bind(self.kind()).fetch_optional(&mut *db).await)?;
         if ticket && sequence.is_none() {
             return Err(bad("FISCAL_ISSUANCE_POINT_REQUIRED"));
         }
@@ -198,13 +198,13 @@ impl Scope<'_> {
             Operation::Respond { .. } => "clock_timestamp()",
             _ => "timezone('UTC',clock_timestamp())",
         };
-        let value:i64=sqlx::query_scalar(&format!("UPDATE {table} s SET last_assigned=s.next_value,next_value=s.next_value+1,
+        let value:i64=lab_probe!("allocate.advance",fetch_optional, sqlx::query_scalar(&format!("UPDATE {table} s SET last_assigned=s.next_value,next_value=s.next_value+1,
             updated_at={updated} FROM fiscal_sequence_review v
             WHERE s.id=$1 AND v.id=s.id AND v.document_type=s.document_type::text
             AND v.reconciled AND s.next_value BETWEEN 1 AND 9999999999
             AND EXISTS (SELECT FROM api_keys WHERE id=$2 AND (expires_at IS NULL OR expires_at>clock_timestamp()))
             RETURNING s.last_assigned"))
-            .bind(sequence).bind(self.actor).fetch_optional(&mut *db).await?
+            .bind(sequence).bind(self.actor).fetch_optional(&mut *db).await)?
             .ok_or_else(||conflict("FISCAL_SEQUENCE_DISCREPANCY"))?;
         let code = match self.kind() {
             "INVOICE" => "01",
@@ -227,11 +227,11 @@ impl Scope<'_> {
     }
 
     async fn audit(&self, db: &mut PgConnection, id: Uuid) -> Result<()> {
-        sqlx::query("INSERT INTO audit_logs(id,tenant_id,company_id,api_key_id,actor,action,resource,event_class,correlation_id,metadata)
+        lab_probe!("create.audit",execute, sqlx::query("INSERT INTO audit_logs(id,tenant_id,company_id,api_key_id,actor,action,resource,event_class,correlation_id,metadata)
             VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,'FISCAL_AUDIT',$7,$8)")
             .bind(self.tenant).bind(self.company()).bind(self.actor).bind(format!("api-key:{}",self.actor))
             .bind(self.op.policy().0).bind(id.to_string()).bind(self.correlation.to_string())
-            .bind(json!({"environment":self.env(),"type":self.kind()})).execute(db).await?;
+            .bind(json!({"environment":self.env(),"type":self.kind()})).execute(db).await)?;
         Ok(())
     }
 }

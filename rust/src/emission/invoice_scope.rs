@@ -12,14 +12,14 @@ pub(super) use ownership::{Owner, Purpose};
 // The complete FE response is returned on both create and replay. Require
 // explicit read rights too. F1 already holds the actor and grant row locks.
 async fn own_projection(db: &mut PgConnection, scope: &Resolution) -> Result<()> {
-    let allowed:bool=sqlx::query_scalar(
+    let allowed:bool=lab_probe!("scope.projection",fetch_one, sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM billing_lab_grants g
          JOIN api_keys k ON k.id=g.actor AND k.tenant_id=g.tenant_id
          WHERE g.actor=$1 AND g.tenant_id=$2 AND g.company_id=$3 AND g.association_id=$4
            AND g.environment='SANDBOX' AND g.version=$5 AND 'read_own'=ANY(g.operations)
            AND 'invoices:read'=ANY(k.scopes))")
         .bind(scope.actor).bind(scope.tenant).bind(scope.company).bind(scope.association)
-        .bind(scope.version).fetch_one(db).await?;
+        .bind(scope.version).fetch_one(db).await)?;
     if !allowed { return Err(denied()); }
     Ok(())
 }
@@ -28,8 +28,9 @@ pub(super) async fn handle(
     pool: &PgPool, headers: &HeaderMap, target: Target, order: &Value,
     point: Option<&str>, correlation: Uuid,
 ) -> Result<Reply> {
+lab_span!("http.create");
     let proof = auth::InvoiceApplicant::verify(headers,pool).await;
-    let mut tx=pool.begin().await?;
+    let mut tx=lab_probe!("begin.create",op, pool.begin().await)?;
     let mut event=Event::new();
     let resolution=match &proof {
         Ok(proof) => {
@@ -50,7 +51,7 @@ pub(super) async fn handle(
     };
     event.record(&mut tx,target,Operation::Invoice,&decision).await?;
     let bound=match resolution {
-        Err(e) => { tx.commit().await?; return Err(e); }
+        Err(e) => { lab_probe!("commit.denied",op, tx.commit().await)?; return Err(e); }
         Ok(bound) => bound,
     };
     let proof=proof.map_err(|_|denied())?;
@@ -60,12 +61,12 @@ pub(super) async fn handle(
     let result=document::create_order(&mut tx,&scope,headers,order,Some(&bound)).await;
     if result.is_ok() {
         invoice_lab::revalidate(&mut tx,&proof,target,point,&bound).await?;
-        tx.commit().await?;
+        lab_probe!("commit.create",op, tx.commit().await)?;
     } else if matches!(&result,Err(e) if e.readiness.is_some()) {
         // Readiness fails before assignment. Keep its security event only.
-        tx.commit().await?;
+        lab_probe!("commit.declined",op, tx.commit().await)?;
     } else {
-        tx.rollback().await?;
+        lab_probe!("rollback.create",op, tx.rollback().await)?;
     }
     result
 }
@@ -78,7 +79,7 @@ pub(super) async fn existing(
         || !matches!(scope.target.environment,Environment::Sandbox) {
         return Err(denied());
     }
-    let row=sqlx::query(
+    let row=lab_probe!("scope.existing",fetch_optional, sqlx::query(
         "SELECT k.state,k.request_hash_version,k.request_hash,d.id,d.issuance_point_id
            FROM fiscal_idempotency_keys_v2 k
            LEFT JOIN fiscal_documents d ON d.id=k.fiscal_document_id AND d.tenant_id=k.tenant_id
@@ -88,7 +89,7 @@ pub(super) async fn existing(
           WHERE k.tenant_id=$1 AND k.association_id=$2 AND k.environment='SANDBOX'
             AND k.operation='CREATE_INVOICE' AND k.key=$3 FOR SHARE OF k")
         .bind(scope.tenant).bind(bound.association).bind(key).bind(bound.consumer)
-        .bind(bound.company).fetch_optional(&mut *db).await?;
+        .bind(bound.company).fetch_optional(&mut *db).await)?;
     let Some(row)=row else {return Ok(None);};
     if row.try_get::<&str,_>("request_hash_version")?!=HASH_VERSION ||
         row.try_get::<&str,_>("request_hash")?!=hash {
@@ -106,18 +107,18 @@ pub(super) async fn existing(
 pub(super) async fn record(
     db:&mut PgConnection,bound:&Resolution,id:Uuid,key:&str,hash:&str,
 ) -> Result<()> {
-    let changed=sqlx::query("UPDATE fiscal_documents SET origin_consumer_id=$1,origin_association_id=$2
+    let changed=lab_probe!("scope.bind",execute, sqlx::query("UPDATE fiscal_documents SET origin_consumer_id=$1,origin_association_id=$2
         WHERE id=$3 AND tenant_id=$4 AND company_id=$5 AND environment='SANDBOX'
           AND type='INVOICE' AND issuance_point_id=$6 AND origin_consumer_id IS NULL
           AND origin_association_id IS NULL AND idempotency_key=$7 AND request_hash=$8")
         .bind(bound.consumer).bind(bound.association).bind(id).bind(bound.tenant)
-        .bind(bound.company).bind(bound.point).bind(key).bind(hash).execute(&mut *db).await?;
+        .bind(bound.company).bind(bound.point).bind(key).bind(hash).execute(&mut *db).await)?;
     if changed.rows_affected()!=1 {return Err(denied());}
-    sqlx::query("INSERT INTO fiscal_idempotency_keys_v2(id,tenant_id,association_id,environment,
+    lab_probe!("scope.idempotency",execute, sqlx::query("INSERT INTO fiscal_idempotency_keys_v2(id,tenant_id,association_id,environment,
             operation,key,request_hash_version,request_hash,state,fiscal_document_id,first_api_key_id,
             attempt_count,version,updated_at)
         VALUES(gen_random_uuid(),$1,$2,'SANDBOX','CREATE_INVOICE',$3,$4,$5,'COMMITTED',$6,$7,1,1,now())")
         .bind(bound.tenant).bind(bound.association).bind(key).bind(HASH_VERSION).bind(hash)
-        .bind(id).bind(bound.actor).execute(db).await?;
+        .bind(id).bind(bound.actor).execute(db).await)?;
     Ok(())
 }

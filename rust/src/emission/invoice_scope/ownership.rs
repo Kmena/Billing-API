@@ -42,14 +42,15 @@ impl<'a> Owner<'a> {
         pool:&PgPool, headers:&'a HeaderMap, target:Target, id:Uuid,
         purpose:Purpose, event:&mut Event,
     ) -> Result<(Tx<'static>,Self)> {
+    lab_span!("owner.open");
         let proof=auth::InvoiceApplicant::verify(headers,pool).await
             .map_err(|e|Denied::new(e.status().as_u16(),e.code))?;
-        let mut tx=pool.begin().await?;
+        let mut tx=lab_probe!("begin.owner",op, pool.begin().await)?;
         match Self::bind(&mut tx,proof,Some(target),id,purpose,event).await {
             Ok(owner)=>Ok((tx,owner)),
             Err(error)=>{
                 event.record(&mut tx,target,purpose.operation(),&Err(Denied::new(error.status,&error.code))).await?;
-                tx.commit().await?;
+                lab_probe!("commit.owner_denial",op, tx.commit().await)?;
                 Err(error)
             }
         }
@@ -59,18 +60,19 @@ impl<'a> Owner<'a> {
         tx:&mut Tx<'_>, proof:auth::InvoiceApplicant<'a>, target:Option<Target>, id:Uuid,
         purpose:Purpose, event:&mut Event,
     ) -> Result<Self> {
+    lab_span!("owner.bind");
         event.actor=Some(proof.id());
         // Discover the point only within the caller's live association.
         // Re-check all joins after the company lock, including ownership of
         // the immutable creation ledger. No locks from different lock orders.
-        let row:Option<(Uuid,String)>=sqlx::query_as(
+        let row:Option<(Uuid,String)>=lab_probe!("owner.document",fetch_optional, sqlx::query_as(
             "SELECT d.company_id,left(d.consecutive,8)
              FROM fiscal_documents d JOIN billing_lab_grants g
              ON g.actor=$1 AND g.company_id=d.company_id AND g.tenant_id=d.tenant_id
              AND g.association_id=d.origin_association_id AND g.consumer_id=d.origin_consumer_id
              AND d.environment=g.environment AND d.issuance_point_id=ANY(g.point_ids)
              WHERE d.id=$2 AND d.type='INVOICE' AND d.environment='SANDBOX' AND d.disposed_at IS NULL")
-            .bind(proof.id()).bind(id).fetch_optional(&mut **tx).await?;
+            .bind(proof.id()).bind(id).fetch_optional(&mut **tx).await)?;
         let (company,point)=row.ok_or_else(missing)?;
         let target=target.unwrap_or(Target{company,environment:Environment::Sandbox});
         if target.company!=company || delivery::permitted(company) { return Err(denied()); }
@@ -84,9 +86,10 @@ impl<'a> Owner<'a> {
     }
 
     pub(in crate::emission) async fn check(&self, tx:&mut Tx<'_>) -> Result<()> {
+    lab_span!("owner.recheck");
         let grant=&self.grant;
         own_projection(tx,grant).await?;
-        let order:Option<String>=sqlx::query_scalar(
+        let order:Option<String>=lab_probe!("owner.order",fetch_optional, sqlx::query_scalar(
             "SELECT d.idempotency_key FROM fiscal_documents d
              JOIN fiscal_idempotency_keys_v2 k ON k.fiscal_document_id=d.id AND k.tenant_id=d.tenant_id
                AND k.association_id=d.origin_association_id AND k.environment=d.environment
@@ -103,7 +106,7 @@ impl<'a> Owner<'a> {
             .bind(self.id).bind(grant.company).bind(grant.tenant).bind(grant.consumer)
             .bind(grant.association).bind(grant.point).bind(HASH_VERSION).bind(grant.actor)
             .bind(grant.version).bind(self.purpose.required()).bind(&self.point)
-            .fetch_optional(&mut **tx).await?;
+            .fetch_optional(&mut **tx).await)?;
         if !invoice_lab::candidate(self.target,true,"invoices",&order.ok_or_else(denied)?) {
             return Err(denied());
         }

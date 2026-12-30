@@ -44,8 +44,9 @@ class LabPath(PurePosixPath):
 
 
 class MmapTest(unittest.TestCase):
-    def launch(self, mode, role="worker", error=None, wake=None, prepare=None, fault=None, scope=None, trace=None):
+    def launch(self, mode, role="worker", error=None, wake=None, prepare=None, fault=None, scope=None, trace=None, flags=None):
         host = {THRESHOLD: "1", "GLIBC_TUNABLES": "ignored", "MALLOC_ARENA_MAX": "1"}
+        host.update(flags or {})
         if trace is not None:
             host["BILLING_LAB_SLOT_TRACE"] = trace
         if scope is not None:
@@ -91,6 +92,28 @@ class MmapTest(unittest.TestCase):
         self.assertEqual(baseline["USE_REAL_HACIENDA"], "false")
         self.assertEqual(self.launch("128k"), {**baseline, THRESHOLD: "131072"})
         self.assertEqual(self.launch("default"), baseline)
+
+    def test_activation_probe_and_planning_are_independent(self):
+        trace, plan = "BILLING_LAB_ACT_TRACE", "BILLING_LAB_JOIN_ONE"
+        base = self.launch(None, scope="ba01-scope")
+        for flags in ({trace:"1"}, {plan:"1"}, {trace:"1",plan:"1"}):
+            self.assertEqual(self.launch(None, scope="ba01-scope", flags=flags), {**base, **flags})
+            self.launch(None, error="LAB_TRACE_CONFIG", flags=flags)
+        for name in (trace, plan):
+            for value in ("0", "true", "2", "1 "):
+                self.launch(None, error="LAB_TRACE_CONFIG", scope="ba01-scope", flags={name:value})
+        self.launch(None, role="api", error="LAB_PLAN_CONFIG", scope="ba01-scope", flags={plan:"1"})
+        self.assertEqual(self.launch(None, scope="ba01-scope", flags={"PGOPTIONS":"other"}), base)
+
+    def test_api_plan_never_reaches_worker(self):
+        flag = "BILLING_LAB_API_JOIN_ONE"
+        self.launch(None, error="LAB_PLAN_CONFIG", scope="ba01-scope", flags={flag:"1"})
+        self.launch(None, role="api", error="LAB_TRACE_CONFIG", flags={flag:"1"})
+        for invalid in ("", "yes", "0", "2", "1 "):
+            self.launch(None, role="api", error="LAB_TRACE_CONFIG", scope="ba01-scope",
+                        flags={flag:invalid})
+        self.assertNotIn(flag, self.launch(None, scope="ba01-scope"))
+        self.assertNotIn(flag, self.launch(None, scope="ba01-scope", flags={"BILLING_LAB_JOIN_ONE":"1"}))
 
     def test_slot_trace_only_for_explicit_lab_worker(self):
         flag = "BILLING_LAB_SLOT_TRACE"

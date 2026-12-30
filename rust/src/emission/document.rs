@@ -19,14 +19,14 @@ pub(super) async fn fetch(
     id: Uuid,
     kind: &str,
 ) -> Result<Value> {
-    sqlx::query_scalar(include_str!("document.sql"))
+    lab_probe!("document.projection",fetch_optional, sqlx::query_scalar(include_str!("document.sql"))
         .bind(id)
         .bind(scope.tenant)
         .bind(scope.company())
         .bind(scope.env())
         .bind(kind)
         .fetch_optional(db)
-        .await?
+        .await)?
         .ok_or_else(|| conflict("FISCAL_IDENTITY_INTEGRITY_ERROR"))
 }
 
@@ -249,6 +249,7 @@ pub(super) async fn create_order(
     order: &Value,
     #[cfg(feature="lab-multi")] origin: Option<&access::invoice_lab::Resolution>,
 ) -> Result<Reply> {
+lab_span!("create.order");
     let key = idempotency(headers)?;
     let ticket = matches!(scope.op, Operation::Ticket);
     let invoice = matches!(scope.op, Operation::Invoice | Operation::Ticket);
@@ -311,11 +312,11 @@ pub(super) async fn create_order(
     if ticket && order.get("issuancePoint").is_some() {
         return Err(bad("SANDBOX_ISSUANCE_POINT_INVALID"));
     }
-    let issuer: Value = sqlx::query_scalar(include_str!("issuer.sql"))
+    let issuer: Value = lab_probe!("create.issuer",fetch_optional, sqlx::query_scalar(include_str!("issuer.sql"))
         .bind(scope.company())
         .bind(scope.tenant)
         .fetch_optional(&mut *db)
-        .await?
+        .await)?
         .ok_or_else(|| Denied::new(422, "FISCAL_ISSUANCE_BLOCKED"))?;
     let (body, source, reference) = if invoice {
         (order.clone(), None, None)
@@ -360,7 +361,9 @@ pub(super) async fn create_order(
         &security,
     );
     let id = Uuid::new_v4();
-    sqlx::query(r#"INSERT INTO fiscal_documents(id,tenant_id,company_id,environment,type,issuance_point_id,
+    #[cfg(feature="lab-multi")]
+    crate::activation::identify(id,scope.company(),None);
+    lab_probe!("create.document",execute, sqlx::query(r#"INSERT INTO fiscal_documents(id,tenant_id,company_id,environment,type,issuance_point_id,
         branch_code,terminal_code,sequence_value,consecutive,clave,security_code,issue_date,issuer_snapshot,
         receiver_snapshot,currency,exchange_rate,sale_condition,credit_term_days,payment_method,lines,totals,
         idempotency_key,request_hash,source_fiscal_document_id,reference_snapshot,updated_at)
@@ -370,7 +373,7 @@ pub(super) async fn create_order(
         .bind(id).bind(scope.tenant).bind(scope.company()).bind(scope.env()).bind(scope.kind()).bind(number.point)
         .bind(number.branch).bind(number.terminal).bind(number.value).bind(&number.consecutive).bind(&fiscal_key).bind(security)
         .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).bind(&issuer).bind(&body).bind(&totals)
-        .bind(key).bind(&hash).bind(source).bind(&reference).execute(&mut *db).await?;
+        .bind(key).bind(&hash).bind(source).bind(&reference).execute(&mut *db).await)?;
     #[cfg(feature="lab-multi")]
     if let Some(grant)=origin {
         invoice_scope::record(db,grant,id,key,&hash).await?;

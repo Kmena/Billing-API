@@ -100,9 +100,9 @@ impl Publication {
     // A lost COMMIT response does not establish that the transaction failed.
     // Retain files by default once COMMIT can have reached PostgreSQL.
     pub async fn seal(&mut self, db: &mut PgConnection) -> Result<String> {
-        let xid = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+        let xid = lab_probe!("files.xid",fetch_one, sqlx::query_scalar("SELECT pg_current_xact_id()::text")
             .fetch_one(db)
-            .await?;
+            .await)?;
         self.committing = true;
         Ok(xid)
     }

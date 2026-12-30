@@ -90,6 +90,7 @@ fn material(checked:&Readiness, bytes:&[u8], company:Uuid, fp:&str) -> Option<(S
 }
 
 pub(crate) async fn for_signer(scope:&Resolution, fp:&str) -> Option<(String,String)> {
+lab_span!("material.signer");
     if !enabled() || scope.read_only { return None; }
     let (tenant,company,fp)=(scope.tenant,scope.company,fp.to_owned());
     tokio::task::spawn_blocking(move || {
@@ -101,11 +102,18 @@ pub(crate) async fn for_signer(scope:&Resolution, fp:&str) -> Option<(String,Str
 // One isolated fixture read per action. Never populate process-wide
 // environment variables, copy certificate material to the caller or log it.
 pub(crate) async fn delivery_packet(scope:&Resolution,reference:&str,fp:&str) -> Option<String> {
+lab_span!("material.delivery");
     if !enabled() || scope.read_only || !scope.worker { return None; }
     let (tenant,company)=(scope.tenant,scope.company);
     let reference=reference.to_owned();
     let cert=format!("fiscal-certs/{company}/sandbox/cert-{fp}");
-    tokio::task::spawn_blocking(move || {
+    #[cfg(feature="lab-multi")]
+    let (task_span,marker)=(crate::activation::enter("material.blocking"),crate::activation::Blocking::new());
+    #[cfg(feature="lab-multi")]
+    let started=marker.clone();
+    let data=tokio::task::spawn_blocking(move || {
+        #[cfg(feature="lab-multi")]
+        started.arrived();
         let (checked,bytes)=checked_packet(tenant,company)?;
         if !checked.available(SecretKind::Hacienda,&reference)
             || !checked.available(SecretKind::Certificate,&cert) { return None; }
@@ -116,10 +124,14 @@ pub(crate) async fn delivery_packet(scope:&Resolution,reference:&str,fp:&str) ->
         if number.is_empty() || number.len()>6 || number.starts_with('0')
             || !number.bytes().all(|v|v.is_ascii_digit()) {return None;}
         Some(value.to_owned())
-    }).await.ok().flatten()
+    }).await.ok().flatten();
+    #[cfg(feature="lab-multi")]
+    marker.began(task_span,"material.wait");
+    data
 }
 
 pub(crate) async fn check(scope:&Resolution) -> Readiness {
+lab_span!("material.readiness");
     if !enabled() { return Readiness::default(); }
     let (tenant,company)=(scope.tenant,scope.company);
     tokio::task::spawn_blocking(move || checked_packet(tenant,company).map(|(checked,_)|checked))

@@ -43,15 +43,15 @@ pub(super) async fn turn(
     pool:&PgPool, health_company:Uuid, cursor:Uuid,
 )->Result<Option<(Uuid,i64)>> {
     if !enabled() || !permitted(health_company) {return Err(blocked());}
-    Ok(sqlx::query_as(TURN).bind(health_company).bind(cursor).fetch_optional(pool).await?)
+    Ok(lab_probe!("pool.turn",fetch_optional, sqlx::query_as(TURN).bind(health_company).bind(cursor).fetch_optional(pool).await)?)
 }
 
 // Exclude concurrent admissions from another process of this clone.
 // CLAIM_V2 checks for live leases again after taking this lock.
 pub(super) async fn slot(tx:&mut Tx<'_>)->Result<bool> {
     if !enabled() {return Err(blocked());}
-    Ok(sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('ba01-scope:serial',7))")
-        .fetch_one(&mut **tx).await?)
+    Ok(lab_probe!("lock.serial",fetch_one, sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('ba01-scope:serial',7))")
+        .fetch_one(&mut **tx).await)?)
 }
 
 #[derive(PartialEq)]
@@ -64,6 +64,7 @@ pub(super) struct Approval {
 }
 
 pub(super) async fn approve(tx:&mut Tx<'_>,j:&Job)->Result<Approval> {
+lab_span!("approve");
     if !enabled() || permitted(j.doc.target.company) || j.mr() || !j.single() || j.doc.kind!=Kind::Invoice
         || !matches!(j.phase.as_str(),"TOKEN"|"VALIDATE"|"POST"|"QUERY")
         || j.policy["transport"]!="SIMULATOR_TLS" || j.policy["single"]!=true
@@ -74,11 +75,11 @@ pub(super) async fn approve(tx:&mut Tx<'_>,j:&Job)->Result<Approval> {
     let point=&j.sequence[..8];
     let grant=invoice_lab::worker_scope(tx,j.id,j.actor,j.doc.target,point).await?;
     if grant.tenant!=j.doc.tenant {return Err(blocked());}
-    let row=sqlx::query_as::<_,(String,String,String,Uuid,Value)>(include_str!("approval.sql"))
+    let row=lab_probe!("approve.proof",fetch_optional, sqlx::query_as::<_,(String,String,String,Uuid,Value)>(include_str!("approval.sql"))
         .bind(j.id).bind(j.actor).bind(j.correlation).bind(&j.phase).bind(&j.policy)
         .bind(j.doc.id).bind(j.doc.tenant).bind(j.doc.target.company).bind(grant.point)
         .bind(grant.association).bind(grant.consumer).bind(&j.sequence).bind(&j.clave)
-        .bind(&j.signed).fetch_optional(&mut **tx).await?.ok_or_else(blocked)?;
+        .bind(&j.signed).fetch_optional(&mut **tx).await)?.ok_or_else(blocked)?;
     if !invoice_lab::candidate(j.doc.target,true,"invoices",&row.0)
         || grant!=invoice_lab::worker_scope(tx,j.id,j.actor,j.doc.target,point).await? {
         return Err(blocked());
@@ -88,6 +89,7 @@ pub(super) async fn approve(tx:&mut Tx<'_>,j:&Job)->Result<Approval> {
 
 impl Approval {
     pub(super) async fn material(&self)->Result<String> {
+    lab_span!("approve.material");
         invoice_lab::issuer::delivery_packet(&self.grant,&self.reference,&self.fingerprint)
             .await.ok_or_else(blocked)
     }
@@ -95,6 +97,7 @@ impl Approval {
     pub(super) async fn verify(
         &self,tx:&mut Tx<'_>,j:&Job,
     )->Result<(signing::Signed,String)> {
+    lab_span!("verify");
         if self!=&approve(tx,j).await? {return Err(blocked());}
         let submitting=j.phase!="QUERY" && j.continuation!="QUERY";
         let (signed,active)=signed_evidence(tx,j.doc,submitting).await?;

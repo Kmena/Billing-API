@@ -61,12 +61,18 @@ async fn listen(pool: &PgPool, health: &str, notices: watch::Sender<()>) {
         if let Ok(Ok(mut listener)) = timeout(Duration::from_secs(2), subscribe(pool, health)).await {
             // Includes reconnect. The next snapshot covers the entire gap.
             notices.send_replace(());
+            #[cfg(feature="lab-multi")]
+            crate::activation::point("listener.ready");
             // Existing health pulses double as a watchdog for silent sockets.
             // They never wake a claim. A busy worker can safely resubscribe.
             while let Ok(Ok(Some(message))) = timeout(SWEEP, listener.try_recv()).await {
                 retry = 250;
                 if message.channel() == WORK {
+                #[cfg(feature="lab-multi")]
+                crate::activation::point("listener.message");
                     notices.send_replace(());
+                    #[cfg(feature="lab-multi")]
+                    crate::activation::point("listener.hint");
                 }
                 tokio::task::yield_now().await;
             }
@@ -169,13 +175,21 @@ async fn wait_for_work(
     }
     tokio::select! {
         biased;
-        _ = sleep_until(until) => Ok(true),
+        _ = sleep_until(until) => {
+            #[cfg(feature="lab-multi")]
+            crate::activation::point("tokio.timer");
+            Ok(true)
+        },
         // An indefinite stream of hints cannot starve a due heartbeat.
         _ = sleep_until(pulse_at) => Ok(false),
         changed = rx.changed() => {
             changed.map_err(|_| blocked())?;
+            #[cfg(feature="lab-multi")]
+            crate::activation::point("tokio.resume");
             let coalesce = Instant::now() + Duration::from_millis(15);
             sleep_until(until.min(coalesce)).await;
+            #[cfg(feature="lab-multi")]
+            crate::activation::point("tokio.coalesced");
             Ok(true)
         }
     }
@@ -198,11 +212,16 @@ async fn drive(
         // remains visible to changed(), even if it precedes the await.
         if let Some(rx) = &mut notices {
             rx.borrow_and_update();
+            #[cfg(feature="lab-multi")]
+            crate::activation::point("tokio.scan");
         }
         // Keep the first admission lock as the health observer's start fence.
-        let state = match step(pool, provider, owner, company, notices.is_some() && !first, control,
+        let task = step(pool, provider, owner, company, notices.is_some() && !first, control,
             #[cfg(all(feature="lab",feature="lab-multi"))] &mut cursor,
-        ).await {
+        );
+        #[cfg(feature="lab-multi")]
+        let task=crate::activation::root("worker.step",task);
+        let state = match task.await {
             Ok(step) => step,
             Err(e) => {
                 control.unavailable();

@@ -109,6 +109,8 @@ pub async fn start(entry: Entry) -> Result<()> {
     }
 
     MODE.set(mode).map_err(|_| "Process already configured")?;
+    #[cfg(feature="lab-multi")]
+    crate::activation::start(match mode {Mode::Api=>"api",Mode::Worker=>"worker",_=>"other"})?;
     let url = env::var("DATABASE_URL").map_err(|_| "Missing DATABASE_URL")?;
     let mut term = signal(SignalKind::terminate()).map_err(|_| "Cannot handle SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "Cannot handle SIGINT")?;
@@ -122,8 +124,25 @@ pub async fn start(entry: Entry) -> Result<()> {
     // Finish validating and binding every requested role before starting any.
     let processor = if mode.worker() {
         let worker = delivery::Processor::new().map_err(|_| "Worker configuration invalid")?;
-        let pool = PgPoolOptions::new().max_connections(5).connect(&url)
-            .await.map_err(|_| "Database unavailable")?;
+        let options = PgPoolOptions::new().max_connections(5);
+        #[cfg(feature="lab-multi")]
+        let options = crate::activation::observer(options);
+        let config = url.parse::<sqlx::postgres::PgConnectOptions>().map_err(|_|"Database unavailable")?;
+        #[cfg(feature="lab-multi")]
+        let config = if option("BILLING_LAB_JOIN_ONE")?.as_deref()==Some("1") {
+            if mode!=Mode::Worker || !crate::access::invoice_lab::enabled()
+                || option("BILLING_PROCESS")?.as_deref()!=Some("worker") {
+                return Err("LAB worker required");
+            }
+            config.options([("join_collapse_limit","1")])
+        } else {config};
+        let pool = options.connect_with(config).await.map_err(|_| "Database unavailable")?;
+        #[cfg(feature="lab-multi")]
+        if option("BILLING_LAB_JOIN_ONE")?.as_deref()==Some("1") {
+            if sqlx::query_scalar::<_, String>("SHOW join_collapse_limit").fetch_one(&pool)
+                .await.ok().as_deref()!=Some("1") {return Err("LAB planning option rejected");}
+            eprintln!("BA01_PLAN worker join_collapse_limit=1");
+        }
         Some((worker, pool))
     } else { None };
     if mode.http() {

@@ -271,6 +271,7 @@ impl Job {
     async fn execute_ready(
         &self, mut phase_db:PhaseDb, provider:&Provider, signed:signing::Signed, raw:String,
     )->Result<Outcome> {
+    lab_span!("phase.execute");
         let mut db:&mut PgConnection=match &mut phase_db {
             PhaseDb::Standard(db)=>db,
             #[cfg(all(feature="lab",feature="lab-multi"))]
@@ -318,7 +319,7 @@ impl Job {
             if !access::invoice_xml_allowed(xml) {
                 return Err(blocked());
             }
-            body = sqlx::query_scalar(include_str!("wire.sql"))
+            body = lab_probe!("post.wire",fetch_one, sqlx::query_scalar(include_str!("wire.sql"))
                 .bind(xml)
                 .bind(&self.clave)
                 .bind(&self.sequence)
@@ -327,7 +328,7 @@ impl Job {
                 .bind(self.doc.target.company)
                 .bind(secure())
                 .fetch_one(&mut *db)
-                .await?;
+                .await)?;
             if self.doc.kind == Kind::Ticket && body["receptor"]["numeroIdentificacion"].is_null() {
                 body.as_object_mut().ok_or_else(blocked)?.remove("receptor");
             }
@@ -353,7 +354,7 @@ impl Job {
         if secure() {
             permit::job(&mut db,self.id,self.doc.id,self.actor,self.mr()).await?;
         }
-        let current:bool=sqlx::query_scalar(
+        let current:bool=lab_probe!("phase.cursor",fetch_one, sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM fiscal_work w JOIN fiscal_jobs j ON j.id=w.id
                 JOIN fiscal_attempts a ON a.job_id=w.id
                 AND a.lease_version=w.lease_version AND a.phase=w.phase AND a.owner_id=w.owner_id
@@ -376,7 +377,7 @@ impl Job {
             .bind(self.id).bind(self.owner).bind(self.version).bind(&self.phase)
             .bind(self.doc.id).bind(self.doc.target.company).bind(self.doc.tenant).bind(self.actor)
             .bind(&self.clave).bind(&self.sequence).bind(&self.policy).bind(peer).bind(&signed.digest)
-            .fetch_one(&mut *db).await?;
+            .fetch_one(&mut *db).await)?;
         if !current || route()!=Some(peer) {return Err(blocked());}
         match phase_db {
             PhaseDb::Standard(db)=>{
@@ -388,7 +389,7 @@ impl Job {
                 if peer!="SIMULATOR_TLS" || !secure() || approval!=scoped::approve(&mut tx,self).await? {
                     return Err(blocked());
                 }
-                tx.commit().await?;
+                lab_probe!("commit.validated",op, tx.commit().await)?;
             }
         }
         if secure() {
@@ -418,25 +419,28 @@ fn t09_only_preparation_has_a_longer_slot() {
 async fn tick(
     pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, control: &mut Control,
 ) -> Result<bool> {
+lab_span!("tick");
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let mut slot_trace=observation::Slot::offer(owner,company);
+    #[cfg(feature="lab-multi")]
+    crate::activation::offer(owner,company);
     // Never leave an advisory lock waiter in PostgreSQL after local
     // cancellation. Each failed attempt releases its transaction and pool
     // connection before sleeping. Contention is not a successful empty poll.
     let mut retry = 100;
     let mut tx = loop {
         if control.stopping() { return Ok(false); }
-        let mut candidate = pool.begin().await?;
-        let acquired: bool = sqlx::query_scalar(
+        let mut candidate = lab_probe!("begin.admission",op, pool.begin().await)?;
+        let acquired: bool = lab_probe!("lock.issuer",fetch_one, sqlx::query_scalar(
             "SELECT pg_try_advisory_xact_lock(hashtextextended($1,7))",
         )
         .bind(company.to_string())
         .fetch_one(&mut *candidate)
-        .await?;
+        .await)?;
         #[cfg(all(feature="lab",feature="lab-multi"))]
         let acquired=acquired && (!scoped::active() || scoped::slot(&mut candidate).await?);
         if acquired { break candidate; }
-        candidate.rollback().await?;
+        lab_probe!("rollback.busy",op, candidate.rollback().await)?;
         #[cfg(feature = "lab")]
         if retry == 100 { eprintln!("billing: issuer admission busy"); }
         tokio::select! {
@@ -454,16 +458,16 @@ async fn tick(
     let claim=if scoped::active() {scoped::CLAIM_V2} else {claim};
     #[cfg(all(feature="lab",feature="lab-multi"))]
     slot_trace.reason("claim_error");
-    let Some(row) = sqlx::query(claim)
+    let Some(row) = lab_probe!("claim",fetch_optional, sqlx::query(claim)
         .bind(company)
         .bind(route().ok_or_else(blocked)?)
         .bind(approved_order())
         .fetch_optional(&mut *tx)
-        .await?
+        .await)?
     else {
         #[cfg(all(feature="lab",feature="lab-multi"))]
         slot_trace.reason("no_row");
-        tx.commit().await?;
+        lab_probe!("commit.empty",op, tx.commit().await)?;
         return Ok(false);
     };
     let expired = row.try_get::<Option<Uuid>, _>("owner_id")?.is_some();
@@ -472,6 +476,8 @@ async fn tick(
     let mut job = Job::from(row, owner)?;
     #[cfg(all(feature="lab",feature="lab-multi"))]
     slot_trace.claim(&job);
+    #[cfg(feature="lab-multi")]
+    crate::activation::claimed(job.doc.id,company,job.id,job.version,&job.phase);
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let approval=if scoped::active() {
         if job.doc.target.company!=company {return Err(blocked());}
@@ -481,7 +487,7 @@ async fn tick(
         permit::job(&mut tx,job.id,job.doc.id,job.actor,job.mr()).await?;
     }
     if job.mr() && signing::mr_pending(job.id)? {
-        tx.rollback().await?;
+        lab_probe!("rollback.fence",op, tx.rollback().await)?;
         return Ok(false);
     }
     if job.single() {
@@ -544,12 +550,12 @@ async fn tick(
         if raw.as_deref().and_then(|secret|provider.token(&job,secret)).is_none(){
             #[cfg(all(feature="lab",feature="lab-multi"))]
             slot_trace.reason("token_unavailable");
-            sqlx::query("UPDATE fiscal_jobs SET phase='TOKEN',continuation='VALIDATE' WHERE id=$1")
-                .bind(job.id).execute(&mut *tx).await?;
-            tx.commit().await?;
+            lab_probe!("post.renew",execute, sqlx::query("UPDATE fiscal_jobs SET phase='TOKEN',continuation='VALIDATE' WHERE id=$1")
+                .bind(job.id).execute(&mut *tx).await)?;
+            lab_probe!("commit.renew",op, tx.commit().await)?;
             return Ok(true)
         }
-        let reserved=sqlx::query("UPDATE fiscal_tls_orders o SET post_reserved_at=clock_timestamp(),post_lease=$2
+        let reserved=lab_probe!("post.reserve",execute, sqlx::query("UPDATE fiscal_tls_orders o SET post_reserved_at=clock_timestamp(),post_lease=$2
             FROM fiscal_work w LEFT JOIN fiscal_documents d ON d.id=w.document_id AND w.receiver_message_id IS NULL
             WHERE o.job_id=$1 AND o.job_id=w.id AND o.tenant_id=w.tenant_id AND o.company_id=w.company_id AND o.route=$3
             AND o.clave=w.clave AND (
@@ -563,7 +569,7 @@ async fn tick(
             AND w.post_count=0 AND w.query_count=0 AND NOT w.acknowledged
             AND EXISTS(SELECT FROM fiscal_attempts a WHERE a.job_id=w.id AND a.lease_version=w.lease_version
                        AND a.phase='VALIDATE' AND a.result='VALIDATED' AND a.http_status IN (400,404))")
-            .bind(job.id).bind(job.version).bind(route()).execute(&mut *tx).await?;
+            .bind(job.id).bind(job.version).bind(route()).execute(&mut *tx).await)?;
         if reserved.rows_affected()!=1 {
             #[cfg(all(feature="lab",feature="lab-multi"))]
             slot_trace.reason("reservation_guard");
@@ -573,10 +579,10 @@ async fn tick(
     }
     // Reserve a possible transmission until the fenced completion commits
     // positive evidence of no write. Phase budgets use fiscal_attempts instead.
-    sqlx::query("UPDATE fiscal_jobs SET owner_id=$2,lease_version=$3,lease_until=clock_timestamp()+make_interval(secs=>$4),
+    lab_probe!("reserve.job",execute, sqlx::query("UPDATE fiscal_jobs SET owner_id=$2,lease_version=$3,lease_until=clock_timestamp()+make_interval(secs=>$4),
        policy=$5,post_count=post_count+(phase='POST')::int,query_count=query_count+(phase='QUERY')::int WHERE id=$1")
-       .bind(job.id).bind(owner).bind(job.version).bind(lease_seconds(&job.phase, job.policy["LEASE"].as_f64().ok_or_else(blocked)?, enabled())).bind(&job.policy).execute(&mut *tx).await?;
-    sqlx::query(
+       .bind(job.id).bind(owner).bind(job.version).bind(lease_seconds(&job.phase, job.policy["LEASE"].as_f64().ok_or_else(blocked)?, enabled())).bind(&job.policy).execute(&mut *tx).await)?;
+    lab_probe!("reserve.attempt",execute, sqlx::query(
         "INSERT INTO fiscal_attempts(job_id,attempt,owner_id,lease_version,phase,phase_attempt)
         VALUES($1,$2,$3,$4,$5,$6)",
     )
@@ -587,16 +593,16 @@ async fn tick(
     .bind(&job.phase)
     .bind(job.attempt)
     .execute(&mut *tx)
-    .await?;
+    .await)?;
     if job.phase == "POST" {
-        sqlx::query("UPDATE fiscal_submissions SET status='SUBMITTING',attempt_count=j.post_count,version=version+1,
+        lab_probe!("reserve.submission",execute, sqlx::query("UPDATE fiscal_submissions SET status='SUBMITTING',attempt_count=j.post_count,version=version+1,
          updated_at=timezone('UTC',clock_timestamp()) FROM fiscal_jobs j WHERE j.id=$1 AND fiscal_submissions.id=j.submission_id")
-         .bind(job.id).execute(&mut *tx).await?;
+         .bind(job.id).execute(&mut *tx).await)?;
     }
     // Until this commit the claim is provisional. After it, complete and
     // fence the entire phase even if termination arrives during transport.
     if control.stopping() {
-        tx.rollback().await?;
+        lab_probe!("rollback.shutdown",op, tx.rollback().await)?;
         #[cfg(all(feature="lab",feature="lab-multi"))]
         slot_trace.reason("shutdown");
         return Ok(false);
@@ -607,13 +613,15 @@ async fn tick(
     }
     #[cfg(all(feature="lab",feature="lab-multi"))]
     slot_trace.committing();
-    tx.commit().await?;
+    lab_probe!("commit.reserve",op, tx.commit().await)?;
     #[cfg(all(feature="lab",feature="lab-multi"))]
     slot_trace.reserved();
+    #[cfg(feature="lab-multi")]
+    crate::activation::point("reserved");
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let execution=if let Some(scope)=approval {
         async {
-            let mut phase=pool.begin().await?;
+            let mut phase=lab_probe!("begin.dispatch",op, pool.begin().await)?;
             let (signed,raw)=scope.verify(&mut phase,&job).await?;
             job.execute_ready(PhaseDb::Scope(phase,scope),provider,signed,raw).await
         }.await
@@ -651,10 +659,12 @@ async fn tick(
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let phase_result=out.code;
     let terminal = out.next.is_empty();
-    let tx = pool.begin().await?;
+    let tx = lab_probe!("begin.finish",op, pool.begin().await)?;
     if finish(pool, tx, &job, out, Completion::Owned).await? {
         #[cfg(all(feature="lab",feature="lab-multi"))]
         slot_trace.finished(phase_result);
+        #[cfg(feature="lab-multi")]
+        crate::activation::point("finished");
         if authenticated || terminal {
             provider.discard(&job, job.token)
         }
@@ -679,10 +689,11 @@ async fn finish(
     mut out: Outcome,
     completion: Completion,
 ) -> Result<bool> {
+lab_span!("finish");
     let owned = matches!(completion, Completion::Owned);
     let expired_old = matches!(completion, Completion::Expired { old: true });
     if owned
-        && sqlx::query(
+        && lab_probe!("finish.lock",fetch_optional, sqlx::query(
             "SELECT id FROM fiscal_jobs WHERE id=$1 AND owner_id=$2 AND lease_version=$3
         AND lease_until>clock_timestamp() AND result IS NULL FOR UPDATE",
         )
@@ -690,7 +701,7 @@ async fn finish(
         .bind(j.owner)
         .bind(j.version)
         .fetch_optional(&mut *tx)
-        .await?
+        .await)?
         .is_none()
     {
         return Ok(false);
@@ -699,22 +710,22 @@ async fn finish(
         sqlx::query("SELECT id FROM receiver_messages WHERE id=$1 AND delivery_status<>'FINISHED' FOR UPDATE")
             .bind(j.doc.id).fetch_optional(&mut *tx).await?.is_some()
     } else {
-        sqlx::query("SELECT s.id FROM fiscal_submissions s JOIN fiscal_documents d ON d.id=s.fiscal_document_id
+        lab_probe!("finish.document",fetch_optional, sqlx::query("SELECT s.id FROM fiscal_submissions s JOIN fiscal_documents d ON d.id=s.fiscal_document_id
             WHERE d.id=$1 AND d.status='READY_TO_SUBMIT' AND s.status NOT IN ('ACCEPTED','REJECTED','SUPERSEDED') FOR UPDATE OF s,d")
-            .bind(j.doc.id).fetch_optional(&mut *tx).await?.is_some()
+            .bind(j.doc.id).fetch_optional(&mut *tx).await)?.is_some()
     };
     if !alive {
         return Ok(false);
     }
     let mut files = signing::Publication::default();
     if let Some(xml) = out.xml.as_deref() {
-        let valid: bool = sqlx::query_scalar(include_str!("evidence.sql"))
+        let valid: bool = lab_probe!("finish.evidence",fetch_one, sqlx::query_scalar(include_str!("evidence.sql"))
             .bind(xml)
             .bind(&j.clave)
             .bind(if j.mr() { Some(&j.sequence) } else { None })
             .bind(if out.code == "ACCEPTED" { "1" } else { "3" })
             .fetch_one(&mut *tx)
-            .await?;
+            .await)?;
         if !valid {
             out = Outcome::review("ERROR_EVIDENCE")
         } else {
@@ -749,7 +760,7 @@ async fn finish(
         j.phase == "POST" && !release_post && !matches!(completion, Completion::Local);
     let ack = out.code == "ACKNOWLEDGED";
     let unknown = j.phase == "POST" && out.next == "QUERY" && !ack;
-    let changed=sqlx::query("UPDATE fiscal_jobs SET result=$2,last_code=$3,continuation=$4,location=coalesce($5,location),
+    let changed=lab_probe!("finish.job_notify",execute, sqlx::query("UPDATE fiscal_jobs SET result=$2,last_code=$3,continuation=$4,location=coalesce($5,location),
         phase=coalesce(nullif($6,''),phase),lease_until=NULL,owner_id=NULL,
         token_version=CASE WHEN $3='AUTHENTICATED' THEN lease_version ELSE token_version END,
         run_at=CASE WHEN $2='REVIEW' AND $7::bigint=0 THEN run_at
@@ -759,12 +770,12 @@ async fn finish(
         resolved_at=CASE WHEN $2 IS NOT NULL THEN clock_timestamp() END
         WHERE id=$1 AND (NOT $10 OR (owner_id=$11 AND lease_version=$12 AND lease_until>clock_timestamp()))")
         .bind(j.id).bind(result).bind(code).bind(continuation).bind(&out.location).bind(&out.next).bind(out.delay)
-        .bind(ack).bind(unknown).bind(owned).bind(j.owner).bind(j.version).bind(i32::from(release_post)).bind(&j.policy).execute(&mut *tx).await?;
+        .bind(ack).bind(unknown).bind(owned).bind(j.owner).bind(j.version).bind(i32::from(release_post)).bind(&j.policy).execute(&mut *tx).await)?;
     if changed.rows_affected() != 1 {
         return Ok(false);
     }
     if secure(){
-        let stored=sqlx::query("UPDATE fiscal_tls_orders SET
+        let stored=lab_probe!("finish.tls",execute, sqlx::query("UPDATE fiscal_tls_orders SET
             validated_at=CASE WHEN $2='VALIDATED' THEN clock_timestamp() ELSE validated_at END,
             acknowledged_at=CASE WHEN $2='ACKNOWLEDGED' THEN clock_timestamp() ELSE acknowledged_at END,
             verified_at=CASE WHEN $3::text IS NOT NULL THEN clock_timestamp() ELSE verified_at END,
@@ -773,16 +784,16 @@ async fn finish(
             .bind(j.id).bind(out.code)
             .bind(out.authority.as_ref().map(|a|a.0.as_str()))
             .bind(out.authority.as_ref().map(|a|a.2.as_str()))
-            .bind(out.authority.as_ref().is_some_and(|a|a.1)).bind(route()).execute(&mut *tx).await?;
+            .bind(out.authority.as_ref().is_some_and(|a|a.1)).bind(route()).execute(&mut *tx).await)?;
         if stored.rows_affected()!=1{return Err(blocked())}
     }
-    let recorded=sqlx::query("UPDATE fiscal_attempts a SET result=$2,finished_at=clock_timestamp(),
+    let recorded=lab_probe!("finish.attempt",execute, sqlx::query("UPDATE fiscal_attempts a SET result=$2,finished_at=clock_timestamp(),
         next_at=CASE WHEN j.result IS NULL THEN j.run_at END,next_phase=nullif($3,''),http_status=$4,provider_body_sha256=$6
         FROM fiscal_jobs j WHERE j.id=$1 AND a.job_id=j.id AND a.lease_version=$5 AND a.finished_at IS NULL")
-        .bind(j.id).bind(out.code).bind(&out.next).bind(out.http).bind(j.version).bind(&out.response_digest).execute(&mut *tx).await?;
+        .bind(j.id).bind(out.code).bind(&out.next).bind(out.http).bind(j.version).bind(&out.response_digest).execute(&mut *tx).await)?;
     if owned && recorded.rows_affected() != 1 {
         // Never free a transmission slot without a durable attempt record.
-        tx.rollback().await?;
+        lab_probe!("rollback.lost",op, tx.rollback().await)?;
         return Ok(false);
     }
     if result == Some("REVIEW") {
@@ -799,19 +810,19 @@ async fn finish(
             FROM fiscal_jobs j WHERE j.id=$1 AND receiver_messages.id=j.receiver_message_id")
             .bind(j.id).execute(&mut *tx).await?;
     } else {
-        sqlx::query(include_str!("project.sql"))
+        lab_probe!("finish.submission",execute, sqlx::query(include_str!("project.sql"))
             .bind(j.id)
             .bind(out.http)
             .bind(possible_post)
             .execute(&mut *tx)
-            .await?;
+            .await)?;
         if out.xml.is_some() {
-            sqlx::query(r#"UPDATE fiscal_documents SET status=$2::text::"FiscalDocumentStatus",updated_at=timezone('UTC',clock_timestamp()) WHERE id=$1"#)
-                .bind(j.doc.id).bind(out.code).execute(&mut *tx).await?;
+            lab_probe!("finish.document_status",execute, sqlx::query(r#"UPDATE fiscal_documents SET status=$2::text::"FiscalDocumentStatus",updated_at=timezone('UTC',clock_timestamp()) WHERE id=$1"#)
+                .bind(j.doc.id).bind(out.code).execute(&mut *tx).await)?;
         }
     }
     let xid = files.seal(&mut tx).await?;
-    if let Err(err) = tx.commit().await {
+    if let Err(err) = lab_probe!("commit.finish",op, tx.commit().await) {
         if let Ok(mut db) = pool.acquire().await {
             files.resolve(&mut db, &xid).await
         }

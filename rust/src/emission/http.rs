@@ -335,7 +335,7 @@ async fn prepare_xml(
 }
 
 async fn prepared(pool:&PgPool,id:Uuid,signed:signing::Signed)->Result<Reply> {
-        let value=sqlx::query_scalar(r#"SELECT jsonb_build_object('fiscalDocumentId',d.id,'status',d.status,
+        let value=lab_probe!("pool.prepared",fetch_one, sqlx::query_scalar(r#"SELECT jsonb_build_object('fiscalDocumentId',d.id,'status',d.status,
             'artifactId',x.id,'schemaVersion',x.schema_version,'unsignedXmlSha256',x.unsigned_xml_sha256,
             'signedXmlSha256',x.signed_xml_sha256,'signedAt',to_char(x.signed_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
             'signatureVerifiedAt',to_char(x.signature_verified_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
@@ -344,7 +344,7 @@ async fn prepared(pool:&PgPool,id:Uuid,signed:signing::Signed)->Result<Reply> {
             AND d.company_id=x.company_id AND d.environment=x.environment AND d.type=x.document_type
             WHERE d.id=$1 AND x.signed_xml_sha256=$2 AND x.signing_certificate_id=$3
             AND x.schema_version='v4.4' AND x.xml_profile_version='serializer-v1'"#)
-            .bind(id).bind(signed.digest).bind(signed.certificate).fetch_one(pool).await?;
+            .bind(id).bind(signed.digest).bind(signed.certificate).fetch_one(pool).await)?;
         Ok((StatusCode::CREATED,value))
 }
 

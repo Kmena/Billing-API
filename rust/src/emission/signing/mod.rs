@@ -48,12 +48,12 @@ async fn audit(
     id: Uuid,
     code: &str,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO audit_logs(id,tenant_id,company_id,api_key_id,actor,action,resource,event_class,metadata)
+    lab_probe!("prepare.audit",execute, sqlx::query("INSERT INTO audit_logs(id,tenant_id,company_id,api_key_id,actor,action,resource,event_class,metadata)
         VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,'FISCAL_AUDIT',$7)")
         .bind(tenant).bind(target.company).bind(actor)
         .bind(actor.map_or_else(||"billing-worker".to_owned(),|id|format!("api-key:{id}")))
         .bind(action).bind(id.to_string()).bind(json!({"result":code,"environment":target.environment.name()}))
-        .execute(db).await?;
+        .execute(db).await)?;
     Ok(())
 }
 
@@ -169,14 +169,14 @@ impl Document {
             "SELECT clave,consecutive FROM fiscal_documents WHERE id=$1 AND tenant_id=$2
             AND company_id=$3 AND environment::text=$4 AND type::text=$5 AND disposed_at IS NULL FOR UPDATE"
         };
-        sqlx::query_as(sql)
+        lab_probe!("prepare.lock",fetch_optional, sqlx::query_as(sql)
             .bind(self.id)
             .bind(self.tenant)
             .bind(self.target.company)
             .bind(self.target.environment.name())
             .bind(self.ty())
             .fetch_optional(db)
-            .await?
+            .await)?
             .ok_or_else(missing)
     }
 }
@@ -335,11 +335,12 @@ async fn sign_locked(
 pub(super) async fn prepare_invoice(
     pool:&PgPool, proof:auth::InvoiceApplicant<'_>, id:Uuid,
 ) -> Result<Signed> {
+lab_span!("http.prepare");
     if std::env::var_os("BILLING_LAB_PREPARE").is_some_and(|mode|mode!="atomic") {
         return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"));
     }
-    let _slot=SLOTS.acquire().await.unwrap();
-    let mut tx=pool.begin().await?;
+    let _slot=lab_probe!("prepare.permit",op, SLOTS.acquire().await).unwrap();
+    let mut tx=lab_probe!("begin.prepare",op, pool.begin().await)?;
     let mut event=Event::new();
     let owner=invoice_scope::Owner::bind(&mut tx,proof,None,id,invoice_scope::Purpose::Prepare,&mut event).await?;
     finish_locked(pool,tx,event,owner.allowed(),Signer::Owner(&owner),owner.target,Kind::Invoice,id,None).await
@@ -367,6 +368,9 @@ async fn finish_locked(
     pool:&PgPool, mut tx:sqlx::Transaction<'_,sqlx::Postgres>, mut event:Event, allowed:Allowed,
     signer:Signer<'_>, target:Target, kind:Kind, id:Uuid, lease:Option<&ReceiverLease<'_>>,
 ) -> Result<Signed> {
+lab_span!("prepare.locked");
+#[cfg(feature="lab-multi")]
+crate::activation::identify(id,target.company,None);
     let actor=allowed.actor;
     let doc = Document {
         tenant: allowed.tenant,
@@ -393,7 +397,7 @@ async fn finish_locked(
         if let Some(lease) = lease {
             lease.advance(tx, &mut files, &stored.digest).await?;
         } else {
-            tx.commit().await?;
+            lab_probe!("commit.existing",op, tx.commit().await)?;
         }
         return Ok(stored);
     }
@@ -421,7 +425,7 @@ async fn finish_locked(
                 return Ok(data);
             }
             let xid = files.seal(&mut tx).await?;
-            if let Err(err) = tx.commit().await {
+            if let Err(err) = lab_probe!("commit.prepare",op, tx.commit().await) {
                 if let Ok(mut connection) = pool.acquire().await {
                     files.resolve(&mut connection, &xid).await;
                 }
@@ -459,17 +463,18 @@ impl Document {
         lease: Option<&ReceiverLease<'_>>,
         _signer:&Signer<'_>,
     ) -> Result<Signed> {
+    lab_span!("prepare.generate");
         let company = identity(db, self.tenant, self.target).await?;
-        let (certificate,fp):(Uuid,String)=sqlx::query_as("SELECT id,coalesce(fingerprint_sha256,'') FROM fiscal_signing_certificates
+        let (certificate,fp):(Uuid,String)=lab_probe!("prepare.certificate",fetch_optional, sqlx::query_as("SELECT id,coalesce(fingerprint_sha256,'') FROM fiscal_signing_certificates
             WHERE tenant_id=$1 AND company_id=$2 AND environment::text=$3 AND status='ACTIVE' FOR SHARE")
             .bind(self.tenant).bind(self.target.company).bind(self.target.environment.name()).fetch_optional(&mut **db)
-            .await?.ok_or_else(||Denied::new(422,"ACTIVE_CERTIFICATE_MISSING"))?;
+            .await)?.ok_or_else(||Denied::new(422,"ACTIVE_CERTIFICATE_MISSING"))?;
         let (_, rendered) = match _signer {
             Signer::Standard(..)=>xml::render(db,allowed,self.target,self.kind,self.id,event).await?,
             #[cfg(all(feature="lab",feature="lab-multi"))]
             Signer::Owner(owner)=>{
                 let secrets=access::invoice_lab::issuer::check(&owner.grant).await;
-                xml::render_with(db,allowed,self.target,self.kind,self.id,event,&secrets).await?
+                lab_probe!("prepare.render",op, xml::render_with(db,allowed,self.target,self.kind,self.id,event,&secrets).await)?
             }
         };
         if self.mr() {
@@ -480,7 +485,7 @@ impl Document {
         }
         let original = rendered.bytes;
         let prior = self.prior(db, &original).await?;
-        xml::validation::validate(self.kind, &original).await?;
+        lab_probe!("prepare.xsd",op, xml::validation::validate(self.kind, &original).await)?;
         self.check_reference_age(db).await?;
         let output=match _signer {
             Signer::Standard(..)=>engine::process(self.target,&fp,&company,Some(&original)).await?,
@@ -489,19 +494,19 @@ impl Document {
                 let material=access::invoice_lab::issuer::for_signer(&owner.grant,&fp).await
                     .ok_or_else(||Denied::new(422,"FISCAL_SIGNING_CERTIFICATE_SECRET_UNAVAILABLE"))?;
                 owner.check(db).await?;
-                engine::process_material(material,&fp,&company,Some(&original)).await?
+                lab_probe!("prepare.sign",op, engine::process_material(material,&fp,&company,Some(&original)).await)?
             }
         };
         let signed = text(&output, "signed")?;
-        xml::validation::signed(self.kind, signed).await?;
-        let valid: bool = sqlx::query_scalar(
+        lab_probe!("prepare.signed_xsd",op, xml::validation::signed(self.kind, signed).await)?;
+        let valid: bool = lab_probe!("prepare.validity",fetch_one, sqlx::query_scalar(
             "SELECT timezone('UTC',clock_timestamp())<least(valid_to,$2::text::timestamp)
             FROM fiscal_signing_certificates WHERE id=$1",
         )
         .bind(certificate)
         .bind(text(&output, "to")?)
         .fetch_one(&mut **db)
-        .await?;
+        .await)?;
         if !valid {
             return Err(Denied::new(422, "CERTIFICATE_EXPIRED"));
         }
