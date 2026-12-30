@@ -150,6 +150,12 @@ impl Server {
             })
             .connect_lazy(url)
             .map_err(|_| "Invalid DATABASE_URL")?;
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        if std::env::var_os("BILLING_LAB_SCOPE").is_some() {
+            if !writable || !crate::access::invoice_lab::catalog_ready(&pool).await {
+                return Err("LAB scope unavailable");
+            }
+        }
         let app = Router::new()
             .route("/health/ready", get(ready))
             .route("/api/v1/fiscal-documents/{id}", get(document))

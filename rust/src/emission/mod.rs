@@ -6,6 +6,8 @@ pub mod delivery;
 mod dispose;
 mod document;
 mod http;
+#[cfg(all(feature="lab",feature="lab-multi"))]
+mod invoice_scope;
 mod payload;
 mod receiver;
 mod reference_age;
@@ -114,6 +116,12 @@ impl Scope<'_> {
     }
 
     async fn allocate(&self, db: &mut PgConnection, selection: &Value) -> Result<Number> {
+        self.allocate_with(db, selection, &EnvironmentSecrets).await
+    }
+
+    async fn allocate_with(
+        &self, db: &mut PgConnection, selection: &Value, provider: &impl access::SecretProvider,
+    ) -> Result<Number> {
         let ticket = matches!(self.op, Operation::Ticket);
         if ticket && !selection.is_null() {
             return Err(bad("SANDBOX_ISSUANCE_POINT_INVALID"));
@@ -170,7 +178,7 @@ impl Scope<'_> {
             },
             self.target,
             self.op,
-            &EnvironmentSecrets,
+            provider,
             &mut event,
         )
         .await;

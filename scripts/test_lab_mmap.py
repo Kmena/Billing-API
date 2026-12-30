@@ -44,8 +44,10 @@ class LabPath(PurePosixPath):
 
 
 class MmapTest(unittest.TestCase):
-    def launch(self, mode, role="worker", error=None, wake=None, prepare=None, fault=None):
+    def launch(self, mode, role="worker", error=None, wake=None, prepare=None, fault=None, scope=None):
         host = {THRESHOLD: "1", "GLIBC_TUNABLES": "ignored", "MALLOC_ARENA_MAX": "1"}
+        if scope is not None:
+            host["BILLING_LAB_SCOPE"] = scope
         if fault is not None:
             host["BILLING_LAB_WORKER_FAULT"] = fault
         if prepare is not None:
@@ -87,6 +89,16 @@ class MmapTest(unittest.TestCase):
         self.assertEqual(baseline["USE_REAL_HACIENDA"], "false")
         self.assertEqual(self.launch("128k"), {**baseline, THRESHOLD: "131072"})
         self.assertEqual(self.launch("default"), baseline)
+
+    def test_invoice_scope_is_explicit_and_api_only(self):
+        name = "BILLING_LAB_SCOPE"
+        self.assertNotIn(name, self.launch(None))
+        self.assertNotIn(name, self.launch(None, "init", scope="ba01-scope"))
+        for role in ("worker", "standalone"):
+            self.launch(None, role, "LAB_SCOPE_CONFIG", scope="ba01-scope")
+        for malformed in ("", "on", "BA01-SCOPE", "ba01-scope "):
+            self.launch(None, "api", "LAB_SCOPE_CONFIG", scope=malformed)
+        self.assertNotIn(name, self.launch(None))
 
     def test_wake_selector_is_strict_and_worker_only(self):
         name = "BILLING_WORKER_WAKE"

@@ -141,7 +141,7 @@ async fn create(
                 #[cfg(all(feature="lab",feature="lab-multi"))]
                 if access::invoice_lab::candidate(destination,!path.is_empty(),resource,order) {
                     let point = body.get("issuancePoint").map(point_codes).transpose()?;
-                    access::invoice_lab::preview(&pool,&headers,destination,point.as_deref()).await?;
+                    return invoice_scope::handle(&pool,&headers,destination,&body,point.as_deref(),id).await;
                 }
                 return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"));
             }

@@ -239,6 +239,16 @@ pub async fn create(
     headers: &HeaderMap,
     order: &Value,
 ) -> Result<Reply> {
+    create_order(db,scope,headers,order,#[cfg(feature="lab-multi")] None).await
+}
+
+pub(super) async fn create_order(
+    db: &mut PgConnection,
+    scope: &Scope<'_>,
+    headers: &HeaderMap,
+    order: &Value,
+    #[cfg(feature="lab-multi")] origin: Option<&access::invoice_lab::Resolution>,
+) -> Result<Reply> {
     let key = idempotency(headers)?;
     let ticket = matches!(scope.op, Operation::Ticket);
     let invoice = matches!(scope.op, Operation::Invoice | Operation::Ticket);
@@ -286,7 +296,14 @@ pub async fn create(
         (payload::request(scope, order), None)
     };
     let operation = scope.operation();
-    if let Some(mut doc) = existing(db, scope, &operation, scope.kind(), key, Some(&hash), true).await?
+    #[cfg(feature="lab-multi")]
+    let prior = match origin {
+        Some(grant) => invoice_scope::existing(db,scope,grant,key,&hash).await?,
+        None => existing(db, scope, &operation, scope.kind(), key, Some(&hash), true).await?,
+    };
+    #[cfg(not(feature="lab-multi"))]
+    let prior = existing(db, scope, &operation, scope.kind(), key, Some(&hash), true).await?;
+    if let Some(mut doc) = prior
     {
         if ticket { doc["requestHash"]=json!(hash); }
         return Ok((StatusCode::CREATED, doc));
@@ -321,6 +338,19 @@ pub async fn create(
     if let Some(reference) = &reference {
         reference_age::check(text(reference, "issueDate")?, now)?;
     }
+    #[cfg(feature="lab-multi")]
+    let number = match origin {
+        Some(grant) => {
+            let readiness = access::invoice_lab::issuer::check(grant).await;
+            let number = scope.allocate_with(db,&body["issuancePoint"],&readiness).await?;
+            if number.point != grant.point {
+                return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"));
+            }
+            number
+        }
+        None => scope.allocate(db,&body["issuancePoint"]).await?,
+    };
+    #[cfg(not(feature="lab-multi"))]
     let number = scope.allocate(db, &body["issuancePoint"]).await?;
     let security = format!("{:08}", OsRng.gen_range(0..100_000_000));
     let fiscal_key = clave(
@@ -341,9 +371,19 @@ pub async fn create(
         .bind(number.branch).bind(number.terminal).bind(number.value).bind(&number.consecutive).bind(&fiscal_key).bind(security)
         .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).bind(&issuer).bind(&body).bind(&totals)
         .bind(key).bind(&hash).bind(source).bind(&reference).execute(&mut *db).await?;
-    sqlx::query("INSERT INTO fiscal_idempotency_keys(id,tenant_id,company_id,key,api_key_id,operation,request_hash,status,fiscal_document_id,updated_at)
+    #[cfg(feature="lab-multi")]
+    if let Some(grant)=origin {
+        invoice_scope::record(db,grant,id,key,&hash).await?;
+    }
+    #[cfg(not(feature="lab-multi"))]
+    let legacy = true;
+    #[cfg(feature="lab-multi")]
+    let legacy = origin.is_none();
+    if legacy {
+        sqlx::query("INSERT INTO fiscal_idempotency_keys(id,tenant_id,company_id,key,api_key_id,operation,request_hash,status,fiscal_document_id,updated_at)
         VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,'COMPLETED',$7,timezone('UTC',now()))")
         .bind(scope.tenant).bind(scope.company()).bind(key).bind(scope.actor).bind(operation).bind(&hash).bind(id).execute(&mut *db).await?;
+    }
     if !cfg!(feature="lab") {
         delivery::permit::bind(db,scope,id,order,json!({
             "issuer":issuer,"body":body,"totals":totals,"source":source.map(|v|v.to_string()),"reference":reference,

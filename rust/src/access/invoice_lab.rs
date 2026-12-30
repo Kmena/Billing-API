@@ -5,6 +5,8 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::env;
 use uuid::Uuid;
+#[path="issuer_readiness_lab.rs"]
+pub(crate) mod issuer;
 
 fn deny() -> Denied { Denied::new(403, "FISCAL_ISSUANCE_BLOCKED") }
 
@@ -85,8 +87,19 @@ pub(crate) async fn revalidate(
     Ok(())
 }
 
-// F1 exercises the real lock path only. Even a verified resolution is
-// discarded at the previous denial boundary, before allocation or dispatch.
+// Check the installed schema before the LAB listener binds. The command
+// repeats the checksum and role checks in its own transaction.
+pub(crate) async fn catalog_ready(pool: &PgPool) -> bool {
+    enabled() && sqlx::query_scalar::<_,bool>(
+        "SELECT current_user='vt06' AND current_database()='vt06'
+            AND to_regclass('public.billing_lab_grants') IS NOT NULL
+            AND EXISTS(SELECT FROM _sqlx_migrations WHERE version=708 AND success
+              AND encode(checksum,'hex')='d80fd5946c75630a90e2888f7761e20bdad093ece3c44d6d753a86790c7105498fd19b070606d49feab35e8fd30444ee')")
+        .fetch_one(pool).await.unwrap_or(false)
+}
+
+// Preserve F1's rollback test separately from command processing.
+#[cfg(test)]
 pub(crate) async fn preview(
     pool: &PgPool, headers: &axum::http::HeaderMap, target: Target, point: Option<&str>,
 ) -> Result<(),Denied> {
