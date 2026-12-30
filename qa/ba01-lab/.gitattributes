@@ -1,7 +1,10 @@
 reads.sql text eol=lf
+migrations/0708_association_grants.sql -text
 reads.rs text eol=lf
 custody.rs text eol=lf
 worker.rs text eol=lf
+joint.rs text eol=lf
+ownership.rs text eol=lf
 multi.sql -text
 eligible-multi.sql -text
 rotate.sql -text

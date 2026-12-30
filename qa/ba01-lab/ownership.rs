@@ -17,37 +17,69 @@ struct Application {
 }
 
 #[derive(Clone, Copy)]
-struct Policy {
+struct Policy<'a> {
     subject: Application,
     active: bool,
     version: u32,
     from: u32,
     until: u32,
-    points: &'static [u16],
+    points: &'a [u16],
     rights: &'static [&'static str],
 }
 
 #[derive(Clone, Copy)]
-struct Original {
+struct Original<'a> {
     owner: Scope,
     point: u16,
-    origins: &'static [Application],
+    origins: &'a [Application],
 }
 
 #[derive(Clone, Copy)]
-struct Request {
+struct Request<'a> {
     subject: Application,
     credential: u16, // Synthetic ordinal, never a key.
-    active_versions: &'static [u16],
+    active_versions: &'a [u16],
     expected_policy: u32,
     time: u32,
     scope: Scope,
     point: u16,
     operation: &'static str,
-    source: Option<Original>,
+    source: Option<Original<'a>>,
 }
 
 type Decision = Result<(), &'static str>;
+
+// Adapter for ordinal records from the joint LAB projection only.
+#[cfg(ba01_joint)]
+pub(crate) fn decide(
+    actor: &crate::Actor,
+    operation: &'static str,
+    source: Option<&crate::Actor>,
+) -> Decision {
+    let application = |a: &crate::Actor| {
+        let issuer = a.scope.issuer;
+        Application {
+            scope: Scope { tenant: issuer.tenant, company: issuer.company, sandbox: issuer.sandbox },
+            app: a.scope.app,
+            association: a.scope.association,
+        }
+    };
+    let subject = application(actor);
+    let origin = source.map(application);
+    let source = source.map(|a| Original {
+        owner: application(a).scope, point: a.point, origins: origin.as_slice(),
+    });
+    evaluate(
+        Request {
+            subject, credential: actor.id, active_versions: &[actor.id], expected_policy: 1,
+            time: 1, scope: subject.scope, point: actor.point, operation, source,
+        },
+        Policy {
+            subject, active: true, version: actor.version.into(), from: 1, until: 2,
+            points: &[actor.point], rights: crate::RIGHTS,
+        },
+    )
+}
 
 fn evaluate(req: Request, policy: Policy) -> Decision {
     if !req.active_versions.contains(&req.credential) {
@@ -106,13 +138,13 @@ fn evaluate(req: Request, policy: Policy) -> Decision {
 const COMPANY: Scope = Scope { tenant: 1, company: 2, sandbox: true };
 const A: Application = Application { scope: COMPANY, app: 3, association: 4 };
 const B: Application = Application { scope: COMPANY, app: 5, association: 6 };
-const ORIGINAL: Original = Original { owner: COMPANY, point: 7, origins: &[A] };
-const OTHER: Original = Original { origins: &[B], ..ORIGINAL };
-const BASE: Request = Request {
+const ORIGINAL: Original<'static> = Original { owner: COMPANY, point: 7, origins: &[A] };
+const OTHER: Original<'static> = Original { origins: &[B], ..ORIGINAL };
+const BASE: Request<'static> = Request {
     subject: A, scope: COMPANY, point: 7, credential: 8, active_versions: &[8],
     expected_policy: 1, time: 10, operation: "read_own", source: Some(ORIGINAL),
 };
-const POLICY: Policy = Policy {
+const POLICY: Policy<'static> = Policy {
     subject: A, active: true, version: 1, from: 10, until: 20,
     points: &[7], rights: &["read_own"],
 };

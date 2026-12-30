@@ -3,6 +3,7 @@
 #![cfg(all(test, feature = "lab"))]
 #![forbid(unsafe_code)]
 
+#[cfg(not(ba01_joint))]
 use std::io::Read;
 
 const BINDINGS: usize = 12;
@@ -25,7 +26,7 @@ fn expectation(case: usize) -> [usize; 3] {
     [BINDINGS * targets, hits, 0]
 }
 
-fn inspect(input: &str) -> Verdict {
+pub(crate) fn inspect(input: &str) -> Verdict {
     let mut rows = input.lines();
     for case in 1..=CASES {
         let line = rows.next().ok_or((case, "missing"))?;
@@ -50,7 +51,11 @@ fn inspect(input: &str) -> Verdict {
 
 #[test]
 fn database_aggregates() {
+    #[cfg(ba01_joint)]
+    let input = &crate::sections()[2];
+    #[cfg(not(ba01_joint))]
     let mut input = String::new();
+    #[cfg(not(ba01_joint))]
     std::io::stdin().lock().take(LIMIT + 1).read_to_string(&mut input)
         .unwrap_or_else(|_| panic!("invalid aggregate stream"));
     assert!(input.len() <= LIMIT as usize, "excess aggregate data");

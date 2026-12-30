@@ -229,11 +229,13 @@ mod tests {
     }
 }
 
-#[cfg(ba01_trace)]
-mod trace {
+#[cfg(any(ba01_trace, ba01_joint))]
+pub(crate) mod trace {
     use super::*;
     use crate::custody::Issuer;
-    use std::{collections::BTreeSet,io::Read};
+    use std::collections::BTreeSet;
+    #[cfg(not(ba01_joint))]
+    use std::io::Read;
 
     fn bounded(value: &str, max: u16) -> u16 {
         let n = value.parse::<u16>().expect("ordinal");
@@ -241,10 +243,7 @@ mod trace {
         n
     }
 
-    #[test]
-    fn postgres_turns() {
-        let mut raw = String::new();
-        std::io::stdin().lock().take(2049).read_to_string(&mut raw).expect("aggregate input");
+    pub(crate) fn parse(raw: &str) -> (Vec<Scope>, BTreeMap<u16,Scope>, Vec<(Scope,u16,Phase,u16)>) {
         assert!(raw.len() <= 2048 && raw.ends_with('\n') && !raw.contains('\r'));
         let mut turns = Vec::new();
         let mut scopes = BTreeMap::new();
@@ -280,6 +279,18 @@ mod trace {
             assert_eq!(own.iter().map(|s|s.app).collect::<BTreeSet<_>>().len(),2);
             assert_eq!(own.iter().map(|s|s.issuer.company).collect::<BTreeSet<_>>().len(),2);
         }
+        (roster, assignments, turns)
+    }
+
+    #[test]
+    fn postgres_turns() {
+        #[cfg(ba01_joint)]
+        let raw = &crate::sections()[1];
+        #[cfg(not(ba01_joint))]
+        let mut raw = String::new();
+        #[cfg(not(ba01_joint))]
+        std::io::stdin().lock().take(2049).read_to_string(&mut raw).expect("aggregate input");
+        let (roster,assignments,turns) = parse(&raw);
         let mut journal = Journal::default();
         let mut worker = Serial::start(&mut journal,&roster).unwrap();
         for (&job,&scope) in &assignments {
