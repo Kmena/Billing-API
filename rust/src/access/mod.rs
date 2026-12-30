@@ -246,6 +246,30 @@ impl Event {
         operation: Operation<'_>,
         result: &Result<Allowed, Denied>,
     ) -> Result<(), sqlx::Error> {
+        self.record_result(db, target, operation, result.as_ref(), None).await
+    }
+
+    // Only for an already locked, tenant-checked document. Never persist an
+    // unverified resource supplied by the caller on an initial denial.
+    pub(crate) async fn record_document_denial(
+        &self,
+        db: &mut PgConnection,
+        target: Target,
+        operation: Operation<'_>,
+        document: Uuid,
+        denial: &Denied,
+    ) -> Result<(), sqlx::Error> {
+        self.record_result(db, target, operation, Err(denial), Some(document)).await
+    }
+
+    async fn record_result(
+        &self,
+        db: &mut PgConnection,
+        target: Target,
+        operation: Operation<'_>,
+        result: Result<&Allowed, &Denied>,
+        document: Option<Uuid>,
+    ) -> Result<(), sqlx::Error> {
         let (action, scope, series) = operation.policy();
         let action = self.delivery.map_or_else(|| action.to_owned(), |intent| intent.action(operation));
         let (status, code, info) = match result {
@@ -259,11 +283,12 @@ impl Event {
             "warnings": info.as_ref().map(|i| &i["warnings"]),
         });
         sqlx::query("INSERT INTO audit_logs
-            (id, tenant_id, company_id, api_key_id, actor, action, status_code, event_class, metadata)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,'SECURITY',$8)")
+            (id, tenant_id, company_id, api_key_id, actor, action, status_code, event_class, metadata, resource)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,'SECURITY',$8,$9)")
             .bind(self.id).bind(self.tenant).bind(target.company).bind(self.actor)
             .bind(self.actor.map_or_else(|| "anonymous".to_string(), |k| format!("api-key:{k}")))
             .bind(format!("fiscal-access.{action}")).bind(i32::from(status)).bind(metadata)
+            .bind(document.map(|id| id.to_string()))
             .execute(db).await?;
         Ok(())
     }

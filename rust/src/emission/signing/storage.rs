@@ -133,6 +133,26 @@ impl Drop for Publication {
     }
 }
 
+#[test]
+fn denied_publication_removes_only_its_own_provisional_files() {
+    let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    fs::create_dir(&root).unwrap();
+    let prior = root.join("prior.xml");
+    fs::write(&prior, b"previous").unwrap();
+    // Restoring an existing signature never registers it as newly created.
+    drop(Publication::default());
+    assert_eq!(fs::read(&prior).unwrap(), b"previous");
+    let mut files = Publication::default();
+    let provisional = root.join("new.xml");
+    fs::write(&provisional, b"provisional").unwrap();
+    files.created.push((provisional.clone(), fs::metadata(&provisional).unwrap()));
+    drop(files);
+    assert!(!provisional.try_exists().unwrap());
+    assert_eq!(fs::read(&prior).unwrap(), b"previous");
+    fs::remove_file(prior).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
 impl File {
     pub fn read(&self) -> Result<Vec<u8>> {
         Self::verified(&self.key, &self.digest, Some(self.size))

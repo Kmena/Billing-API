@@ -79,30 +79,39 @@ fn prefix(raw: &str) -> Option<&str> {
 }
 
 pub async fn authenticate(headers: &HeaderMap, pool: &PgPool) -> Result<Key, Failure> {
-    let mut keys = headers.get_all("x-api-key").iter();
-    let Some(raw) = keys.next().filter(|s| !s.is_empty()) else {
-        return Err(unauthorized("UNAUTHORIZED", "Missing X-API-Key header."));
-    };
-    if keys.next().is_some() {
-        return Err(invalid());
+    Ok(authenticate_request(headers, pool).await?.key)
+}
+
+// Single-use proof tied to the request header's lifetime. It carries no secret
+// from the header and confers no grant. A worker's Key cannot construct one.
+pub(crate) struct VerifiedRequest<'a> {
+    pub(crate) key: Key,
+    prefix: &'a str,
+    tenant: Uuid,
+    environment: String,
+    profile: Option<String>,
+}
+
+pub(crate) type LockedKey = (Uuid, String, String, Uuid, String, Option<String>, bool, bool);
+
+impl VerifiedRequest<'_> {
+    pub(crate) fn recheck(&self, row: &LockedKey) -> Result<(), Failure> {
+        let (id, prefix, hash, tenant, environment, profile, revoked, expired) = row;
+        if self.key.id != *id || self.prefix != prefix || self.tenant != *tenant {
+            return Err(invalid());
+        }
+        active(*revoked, *expired)?;
+        if &self.key.hash != hash || &self.environment != environment {
+            return Err(invalid());
+        }
+        if &self.profile != profile {
+            return Err(forbidden_profile());
+        }
+        Ok(())
     }
-    let raw = raw.to_str().map_err(|_| invalid())?.to_owned();
-    let unavailable = || Failure {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        code: "SERVICE_UNAVAILABLE",
-        message: "Service unavailable.",
-    };
-    let (id, hash, revoked, expired, v2) = sqlx::query_as::<_, (Uuid, String, bool, bool, bool)>(
-        "SELECT id, key_hash, status = 'REVOKED' OR revoked_at IS NOT NULL,
-         status = 'EXPIRED' OR coalesce(expires_at <= clock_timestamp(), false),
-         coalesce(integration_profile = 'billing-consumer-v2', false)
-         FROM api_keys WHERE key_prefix = $1",
-    )
-    .bind(prefix(&raw).ok_or_else(invalid)?)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| unauthorized("UNAUTHORIZED", "API key authentication failed."))?
-    .ok_or_else(invalid)?;
+}
+
+fn active(revoked: bool, expired: bool) -> Result<(), Failure> {
     if revoked {
         return Err(unauthorized(
             "API_KEY_REVOKED",
@@ -112,9 +121,52 @@ pub async fn authenticate(headers: &HeaderMap, pool: &PgPool) -> Result<Key, Fai
     if expired {
         return Err(unauthorized("API_KEY_EXPIRED", "The API key has expired."));
     }
+    Ok(())
+}
+
+fn forbidden_profile() -> Failure {
+    Failure {
+        status: StatusCode::FORBIDDEN,
+        code: "INTEGRATION_PROFILE_NOT_AUTHORIZED",
+        message: "Forbidden Exception",
+    }
+}
+
+pub(crate) async fn authenticate_request<'a>(
+    headers: &'a HeaderMap,
+    pool: &PgPool,
+) -> Result<VerifiedRequest<'a>, Failure> {
+    let mut keys = headers.get_all("x-api-key").iter();
+    let Some(raw) = keys.next().filter(|s| !s.is_empty()) else {
+        return Err(unauthorized("UNAUTHORIZED", "Missing X-API-Key header."));
+    };
+    if keys.next().is_some() {
+        return Err(invalid());
+    }
+    let raw = raw.to_str().map_err(|_| invalid())?;
+    let prefix = prefix(raw).ok_or_else(invalid)?;
+    let unavailable = || Failure {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "SERVICE_UNAVAILABLE",
+        message: "Service unavailable.",
+    };
+    let (id, hash, revoked, expired, tenant, environment, profile) =
+        sqlx::query_as::<_, (Uuid, String, bool, bool, Uuid, String, Option<String>)>(
+        "SELECT id, key_hash, status = 'REVOKED' OR revoked_at IS NOT NULL,
+         status = 'EXPIRED' OR coalesce(expires_at <= clock_timestamp(), false),
+         tenant_id, environment::text, integration_profile
+         FROM api_keys WHERE key_prefix = $1",
+    )
+    .bind(prefix)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| unauthorized("UNAUTHORIZED", "API key authentication failed."))?
+    .ok_or_else(invalid)?;
+    active(revoked, expired)?;
     // No database connection is held while queued. The blocking task owns the
     // permit until verification actually ends, even if the client disconnects.
     let slot = hash_slot().await.ok_or_else(unavailable)?;
+    let raw = raw.to_owned();
     let hash = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let phc = PasswordHash::new(&hash).ok()?;
@@ -126,19 +178,58 @@ pub async fn authenticate(headers: &HeaderMap, pool: &PgPool) -> Result<Key, Fai
     .await
     .map_err(|_| unavailable())?
     .ok_or_else(invalid)?;
-    if v2 {
-        return Err(Failure {
-            status: StatusCode::FORBIDDEN,
-            code: "INTEGRATION_PROFILE_NOT_AUTHORIZED",
-            message: "Forbidden Exception",
-        });
+    if profile.as_deref() == Some("billing-consumer-v2") {
+        return Err(forbidden_profile());
     }
-    Ok(Key { id, hash })
+    Ok(VerifiedRequest { key: Key { id, hash }, prefix, tenant, environment, profile })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_rechecks_the_locked_identity_and_credential() {
+        let id = Uuid::from_u128(1);
+        let tenant = Uuid::from_u128(2);
+        let proof = VerifiedRequest {
+            key: Key { id, hash: "synthetic-version".into() },
+            prefix: "synthetic",
+            tenant,
+            environment: "TEST".into(),
+            profile: None,
+        };
+        let row: LockedKey = (
+            id, "synthetic".into(), "synthetic-version".into(), tenant,
+            "TEST".into(), None, false, false,
+        );
+        assert!(proof.recheck(&row).is_ok());
+        let reject = |mutated: LockedKey, status: u16, code: &str| {
+            let err = proof.recheck(&mutated).unwrap_err();
+            assert_eq!(err.status().as_u16(), status);
+            assert_eq!(err.code, code);
+        };
+        for index in 0..5 {
+            let mut changed = row.clone();
+            match index {
+                0 => changed.0 = Uuid::from_u128(3),
+                1 => changed.1 = "rotated".into(),
+                2 => changed.2 = "changed-version".into(),
+                3 => changed.3 = Uuid::from_u128(4),
+                _ => changed.4 = "LIVE".into(),
+            }
+            reject(changed, 401, "API_KEY_INVALID");
+        }
+        let mut changed = row.clone();
+        changed.5 = Some("billing-consumer-v2".into());
+        reject(changed, 403, "INTEGRATION_PROFILE_NOT_AUTHORIZED");
+        let mut revoked = row.clone();
+        revoked.6 = true;
+        reject(revoked, 401, "API_KEY_REVOKED");
+        let mut expired = row;
+        expired.7 = true;
+        reject(expired, 401, "API_KEY_EXPIRED");
+    }
 
     #[tokio::test]
     async fn third_verification_waits_for_a_slot_and_times_out_if_busy() {

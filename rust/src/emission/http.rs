@@ -284,11 +284,11 @@ async fn prepare_xml(
 ) -> Response {
     let result=async{
         let id=uuid(&path["id"])?;
-        let key=auth::authenticate(&headers,&pool).await.map_err(|e|Denied::new(e.status().as_u16(),e.code))?;
+        let proof=auth::authenticate_request(&headers,&pool).await.map_err(|e|Denied::new(e.status().as_u16(),e.code))?;
         let (company,environment,ty):(Uuid,String,String)=sqlx::query_as("SELECT d.company_id,d.environment::text,d.type::text
             FROM fiscal_documents d JOIN api_keys k ON k.tenant_id=d.tenant_id JOIN api_key_companies a
             ON a.api_key_id=k.id AND a.company_id=d.company_id WHERE d.id=$1 AND k.id=$2")
-            .bind(id).bind(key.id).fetch_optional(&pool).await?.ok_or_else(missing)?;
+            .bind(id).bind(proof.key.id).fetch_optional(&pool).await?.ok_or_else(missing)?;
         if delivery::secure(){
             let order:String=sqlx::query_scalar("SELECT idempotency_key FROM fiscal_documents WHERE id=$1")
                 .bind(id).fetch_one(&pool).await?;
@@ -302,7 +302,7 @@ async fn prepare_xml(
             "INVOICE"=>xml::Kind::Invoice,"TICKET" if delivery::secure()=>xml::Kind::Ticket,"CREDIT_NOTE"=>xml::Kind::CreditNote,
             "DEBIT_NOTE"=>xml::Kind::DebitNote,_=>return Err(missing())
         };
-        let signed=signing::sign(&pool,&headers,target(&company.to_string(),&environment)?,kind,id).await?;
+        let signed=signing::sign_request(&pool,proof,target(&company.to_string(),&environment)?,kind,id).await?;
         let value=sqlx::query_scalar(r#"SELECT jsonb_build_object('fiscalDocumentId',d.id,'status',d.status,
             'artifactId',x.id,'schemaVersion',x.schema_version,'unsignedXmlSha256',x.unsigned_xml_sha256,
             'signedXmlSha256',x.signed_xml_sha256,'signedAt',to_char(x.signed_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),

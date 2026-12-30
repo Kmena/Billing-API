@@ -193,9 +193,51 @@ pub async fn sign(
         .map_err(|e| Denied::new(e.status().as_u16(), e.code))?;
     authorized_sign(pool, key, target, kind, id, None).await
 }
+
+pub(super) async fn sign_request(
+    pool: &PgPool,
+    proof: auth::VerifiedRequest<'_>,
+    target: Target,
+    kind: Kind,
+    id: Uuid,
+) -> Result<Signed> {
+    sign_locked(pool, &proof.key, Some(&proof), target, kind, id, None).await
+}
+
 pub(super) async fn authorized_sign(
     pool: &PgPool,
     key: auth::Key,
+    target: Target,
+    kind: Kind,
+    id: Uuid,
+    lease: Option<&ReceiverLease<'_>>,
+) -> Result<Signed> {
+    sign_locked(pool, &key, None, target, kind, id, lease).await
+}
+
+// The initial grant and any new artifacts are provisional. Release their
+// transaction before recording its replacement decision in autocommit.
+async fn reject_publication(
+    pool: &PgPool,
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    files: Publication,
+    event: Event,
+    doc: Document,
+    denial: Denied,
+) -> Result<Signed> {
+    tx.rollback().await?;
+    drop(files);
+    let mut db = pool.acquire().await?;
+    event.record_document_denial(
+        &mut db, doc.target, doc.kind.operation(""), doc.id, &denial,
+    ).await?;
+    Err(denial)
+}
+
+async fn sign_locked(
+    pool: &PgPool,
+    key: &auth::Key,
+    proof: Option<&auth::VerifiedRequest<'_>>,
     target: Target,
     kind: Kind,
     id: Uuid,
@@ -205,10 +247,24 @@ pub(super) async fn authorized_sign(
     let mut tx = pool.begin().await?;
     let mut event = Event::new();
     let op = kind.operation("");
-    sqlx::query("SELECT c.id FROM api_keys k JOIN tenants t ON t.id=k.tenant_id
+    // Acquire the existing locks before checking the request's binding. Scope
+    // is read in the next statement so a blocked lock sees current grants.
+    let locked = sqlx::query_as::<_, auth::LockedKey>(
+        "SELECT k.id,k.key_prefix,k.key_hash,k.tenant_id,k.environment::text,k.integration_profile,
+        k.status='REVOKED' OR k.revoked_at IS NOT NULL,
+        k.status='EXPIRED' OR coalesce(k.expires_at<=clock_timestamp(),false)
+        FROM api_keys k JOIN tenants t ON t.id=k.tenant_id
         JOIN api_key_companies a ON a.api_key_id=k.id JOIN companies c ON c.id=a.company_id AND c.tenant_id=t.id
-        WHERE k.id=$1 AND c.id=$2 FOR SHARE OF c,t,k,a").bind(key.id).bind(target.company).execute(&mut *tx).await?;
-    let grant = access::authorize(&mut tx, &key, target, op, &mut event).await;
+        WHERE k.id=$1 AND c.id=$2 FOR SHARE OF c,t,k,a")
+        .bind(key.id).bind(target.company).fetch_optional(&mut *tx).await?;
+    let current = access::authorize(&mut tx, key, target, op, &mut event).await;
+    let grant = match (proof, locked) {
+        (Some(request), Some(row)) => request.recheck(&row)
+            .map_err(|e| Denied::new(e.status().as_u16(), e.code))
+            .and(current),
+        (_, None) if current.is_ok() => Err(Denied::new(403, "API_KEY_COMPANY_NOT_AUTHORIZED")),
+        _ => current,
+    };
     event.record(&mut tx, target, op, &grant).await?;
     let allowed = match grant {
         Ok(a) => a,
@@ -231,6 +287,12 @@ pub(super) async fn authorized_sign(
     let status = doc.preparation_status(&mut tx, true).await?;
     let mut files = if lease.is_some() { Publication::staged() } else { Publication::default() };
     if let Some(stored) = doc.existing(&mut tx).await? {
+        if proof.is_some() {
+            // Freshness can expire while waiting for the document row.
+            if let Err(denial) = access::authorize(&mut tx, key, target, op, &mut event).await {
+                return reject_publication(pool, tx, files, event, doc, denial).await;
+            }
+        }
         delivery::permit::signature(&mut tx,id,&stored,false).await?;
         doc.promote_verified_credit(&mut tx, status).await?;
         if let Some(lease) = lease {
@@ -245,7 +307,9 @@ pub(super) async fn authorized_sign(
         .await;
     match result {
         Ok(data) => {
-            access::authorize(&mut tx, &key, target, op, &mut event).await?;
+            if let Err(denial) = access::authorize(&mut tx, key, target, op, &mut event).await {
+                return reject_publication(pool, tx, files, event, doc, denial).await;
+            }
             delivery::permit::signature(&mut tx,id,&data,true).await?;
             audit(
                 &mut tx,
