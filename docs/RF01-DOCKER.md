@@ -17,6 +17,24 @@ Los procesos `bootstrap` e `init` terminan con código 0. PostgreSQL, el simulad
 
 Comprobá [la disponibilidad local](http://127.0.0.1:8080/health/ready). Deben aparecer `status: ok` y `details.database.status: up`. El puerto del ejemplo supone la configuración predeterminada.
 
+### Perfil de compilación de BA-01
+
+En el código que incorpora BA-01, Compose construye el target `lab` con el perfil Cargo `release` convencional para la API, el worker y los auxiliares `vt04_seed` y `lab_m2m`. El simulador queda fijado al compilar. El target por defecto de `docker build .` sigue siendo `qa`. Para verificar el perfil y el ID de la imagen en uso, ejecutá desde el mismo proyecto:
+
+```sh
+docker image inspect -f '{{.Id}} {{index .Config.Labels "io.qubix.billing.lab-profile"}}' "$(docker compose images -q billing-api)"
+```
+
+Antes de cambiar de perfil, conservá la imagen anterior con una etiqueta local y registrá su ID. Detené las nuevas solicitudes, dejá que el worker drene la cola y conciliá las órdenes con acuse. Para reproducir el perfil anterior desde el mismo código, con el mismo nombre de proyecto y sus volúmenes, ejecutá:
+
+```sh
+docker compose build --build-arg LAB_PROFILE=dev bootstrap
+docker compose down
+docker compose up -d --no-build --wait
+```
+
+Para volver a Release, repetí el procedimiento con `LAB_PROFILE=release`. Conservá los volúmenes en ambos cambios. Verificá el perfil, la salud de los servicios, el estado y las huellas de los XML anteriores, y comprobá que no hubo otro POST para los acuses previos. Ejecutá el cliente de ejemplo sólo si querés generar una nueva FE sintética.
+
 ### Si Docker agotó las subredes automáticas
 
 Ante `all predefined address pools have been fully subnetted`, podés usar el [archivo opcional de redes](../lab/subnets.yaml). Antes comprobá que `10.253.116.0/28` y `10.253.116.16/28` no estén en uso en tu Docker, red local o VPN. Si coinciden, definí otros rangos privados libres en `BILLING_LAB_SUBNET` y `BILLING_INGRESS_SUBNET`. No elimines las redes de otros proyectos.

@@ -2,7 +2,7 @@ name: Billing Rust
 
 on:
   push:
-    branches: [main, develop, qubix/billing-rf01]
+    branches: [main, develop, qubix/billing-rf01, qubix/billing-ba01]
   pull_request:
 
 permissions:
@@ -36,4 +36,20 @@ jobs:
             cargo test --offline --locked --lib
             cargo check --offline --locked --all-targets --features lab
             cargo test --offline --locked --lib --features lab
+            cargo test --offline --locked --release --lib --features lab
           '
+
+      - name: Comprobar el paquete LAB Release y su alternativa dev
+        run: |
+          docker build --target lab -t billing-lab:release .
+          docker build --target lab --build-arg LAB_PROFILE=dev -t billing-lab:dev .
+          for profile in release dev; do
+            image="billing-lab:$profile"
+            test "$(docker image inspect -f '{{index .Config.Labels "io.qubix.billing.lab-profile"}}' "$image")" = "$profile"
+            docker run --rm --network none --pull=never "$image" sh -ec '
+              test "$(id -u):$(id -g)" = 10001:10001
+              for bin in billing-read billing-worker vt04_seed lab_m2m; do
+                test -x "/usr/local/bin/$bin"
+              done
+            '
+          done

@@ -23,13 +23,21 @@ COPY rust/ ./
 RUN cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 
 FROM source AS lab-build
-RUN CARGO_PROFILE_DEV_DEBUG=0 cargo build --offline --locked --features lab \
+ARG LAB_PROFILE=release
+RUN case "$LAB_PROFILE" in \
+        release) artifacts=release ;; \
+        dev) artifacts=debug ;; \
+        *) echo "LAB_PROFILE must be release or dev" >&2; exit 1 ;; \
+    esac \
+    && CARGO_PROFILE_DEV_DEBUG=0 cargo build --profile "$LAB_PROFILE" --offline --locked --features lab \
         --bins --example vt04_seed --example lab_m2m \
     && mkdir -p /out \
-    && cp target/debug/billing-read target/debug/billing-worker \
-        target/debug/examples/vt04_seed target/debug/examples/lab_m2m /out/
+    && cp "target/$artifacts/billing-read" "target/$artifacts/billing-worker" \
+        "target/$artifacts/examples/vt04_seed" "target/$artifacts/examples/lab_m2m" /out/
 
 FROM toolchain AS lab
+ARG LAB_PROFILE=release
+LABEL io.qubix.billing.lab-profile="$LAB_PROFILE"
 COPY --from=lab-build /out/ /usr/local/bin/
 USER 10001:10001
 CMD ["billing-read"]
