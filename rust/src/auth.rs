@@ -136,6 +136,19 @@ pub(crate) async fn authenticate_request<'a>(
     headers: &'a HeaderMap,
     pool: &PgPool,
 ) -> Result<VerifiedRequest<'a>, Failure> {
+    let request = verify_header(headers, pool).await?;
+    if request.profile.as_deref() == Some("billing-consumer-v2") {
+        return Err(forbidden_profile());
+    }
+    Ok(request)
+}
+
+// Keep the header grammar, bounded Argon2 check and revocation checks shared.
+// Only the two typed consumers below/above can classify the result.
+async fn verify_header<'a>(
+    headers: &'a HeaderMap,
+    pool: &PgPool,
+) -> Result<VerifiedRequest<'a>, Failure> {
     let mut keys = headers.get_all("x-api-key").iter();
     let Some(raw) = keys.next().filter(|s| !s.is_empty()) else {
         return Err(unauthorized("UNAUTHORIZED", "Missing X-API-Key header."));
@@ -178,10 +191,29 @@ pub(crate) async fn authenticate_request<'a>(
     .await
     .map_err(|_| unavailable())?
     .ok_or_else(invalid)?;
-    if profile.as_deref() == Some("billing-consumer-v2") {
-        return Err(forbidden_profile());
-    }
     Ok(VerifiedRequest { key: Key { id, hash }, prefix, tenant, environment, profile })
+}
+
+// Not a Key or an authorization. No conversion to the normal request proof.
+#[cfg(all(feature="lab",feature="lab-multi"))]
+pub(crate) struct InvoiceApplicant<'a>(VerifiedRequest<'a>);
+
+#[cfg(all(feature="lab",feature="lab-multi"))]
+impl<'a> InvoiceApplicant<'a> {
+    pub(crate) async fn verify(headers: &'a HeaderMap, pool: &PgPool) -> Result<Self, Failure> {
+        if !crate::access::invoice_lab::enabled() { return Err(forbidden_profile()); }
+        let proof = verify_header(headers, pool).await?;
+        if proof.environment != "TEST" || proof.profile.as_deref() != Some("billing-consumer-v2") {
+            return Err(forbidden_profile());
+        }
+        Ok(Self(proof))
+    }
+
+    pub(crate) fn id(&self) -> Uuid { self.0.key.id }
+
+    pub(crate) fn recheck(&self, locked: &LockedKey) -> Result<(), Failure> {
+        self.0.recheck(locked)
+    }
 }
 
 #[cfg(test)]

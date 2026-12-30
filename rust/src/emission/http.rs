@@ -138,6 +138,11 @@ async fn create(
                 require(body["currency"] == "CRC" && body["saleCondition"] == "01" &&
                     matches!(body["paymentMethod"].as_str(),Some("01"|"02"|"04")), "INVALID_CASH_INVOICE")?;
             } else if !delivery::order_allowed(destination,kind,order) {
+                #[cfg(all(feature="lab",feature="lab-multi"))]
+                if access::invoice_lab::candidate(destination,!path.is_empty(),resource,order) {
+                    let point = body.get("issuancePoint").map(point_codes).transpose()?;
+                    access::invoice_lab::preview(&pool,&headers,destination,point.as_deref()).await?;
+                }
                 return Err(Denied::new(403,"FISCAL_ISSUANCE_BLOCKED"));
             }
         }

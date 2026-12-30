@@ -1,0 +1,103 @@
+//! FE-only identity for the isolated synthetic clone. Never an issuance grant.
+use super::{Denied, Environment, Operation, Target};
+use crate::{auth::{InvoiceApplicant, LockedKey}, emission::delivery};
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Transaction};
+use std::env;
+use uuid::Uuid;
+
+fn deny() -> Denied { Denied::new(403, "FISCAL_ISSUANCE_BLOCKED") }
+
+pub(crate) fn enabled() -> bool {
+    env::var("BILLING_LAB_SCOPE").as_deref() == Ok("ba01-scope")
+        && env::var("BILLING_TRANSPORT").as_deref() == Ok("SIMULATOR_TLS")
+        && delivery::simulation() && delivery::enabled()
+        && env::var_os("DEMO_STAG_PROTECTED_COMPANY_ID").is_none()
+}
+
+pub(crate) fn candidate(target: Target, scoped: bool, resource: &str, order: &str) -> bool {
+    enabled() && scoped && resource == "invoices" && !target.company.is_nil()
+        && matches!(target.environment, Environment::Sandbox)
+        && order.strip_prefix("sim-cobros-").is_some_and(|suffix| {
+            Uuid::parse_str(suffix).is_ok_and(|v| !v.is_nil() && v.to_string() == suffix)
+        })
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Resolution {
+    pub actor: Uuid,
+    pub tenant: Uuid,
+    pub company: Uuid,
+    pub consumer: Uuid,
+    pub association: Uuid,
+    pub point: Uuid,
+    pub version: i64,
+    revisions: Value,
+}
+
+type Tx<'a> = Transaction<'a, Postgres>;
+
+async fn snapshot(
+    tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
+) -> Result<Resolution, Denied> {
+    let rows = sqlx::query_as::<_, (Uuid,Uuid,Uuid,Uuid,i64,Value)>(include_str!("invoice_lab.sql"))
+        .bind(proof.id()).bind(target.company).bind(point)
+        .bind(Operation::Invoice.policy().1)
+        .fetch_all(&mut **tx).await?;
+    let [row] = rows.as_slice() else { return Err(deny()); };
+    Ok(Resolution {
+        actor: proof.id(), company: target.company, tenant: row.0,
+        consumer: row.1, association: row.2, point: row.3, version: row.4, revisions: row.5.clone(),
+    })
+}
+
+pub(crate) async fn resolve(
+    tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
+) -> Result<Resolution, Denied> {
+    if !enabled() || !matches!(target.environment, Environment::Sandbox) { return Err(deny()); }
+    // Match v1 lock order. Wait for company/identity changes before taking
+    // the grant snapshot. Never convert the V2 proof into a v1 key.
+    let locked = sqlx::query_as::<_, LockedKey>(
+        "SELECT k.id,k.key_prefix,k.key_hash,k.tenant_id,k.environment::text,k.integration_profile,
+            k.status<>'ACTIVE' OR k.revoked_at IS NOT NULL,
+            coalesce(k.expires_at<=clock_timestamp(),false)
+         FROM api_keys k JOIN tenants t ON t.id=k.tenant_id
+         JOIN api_key_companies a ON a.api_key_id=k.id
+         JOIN companies c ON c.id=a.company_id AND c.tenant_id=t.id
+         WHERE k.id=$1 AND c.id=$2 AND k.integration_profile='billing-consumer-v2'
+           AND k.environment='TEST' AND t.slug IN ('ba08-lab-0','ba08-lab-1')
+         FOR UPDATE OF c FOR SHARE OF t,k,a")
+        .bind(proof.id()).bind(target.company)
+        .fetch_optional(&mut **tx).await?.ok_or_else(deny)?;
+    proof.recheck(&locked).map_err(|_| deny())?;
+    let scope = snapshot(tx, proof, target, point).await?;
+    revalidate(tx, proof, target, point, &scope).await?;
+    Ok(scope)
+}
+
+pub(crate) async fn revalidate(
+    tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
+    expected: &Resolution,
+) -> Result<(), Denied> {
+    // Fresh statement under the same transaction after any grant/point wait.
+    if !enabled() || !matches!(target.environment, Environment::Sandbox)
+        || expected != &snapshot(tx,proof,target,point).await? { return Err(deny()); }
+    Ok(())
+}
+
+// F1 exercises the real lock path only. Even a verified resolution is
+// discarded at the previous denial boundary, before allocation or dispatch.
+pub(crate) async fn preview(
+    pool: &PgPool, headers: &axum::http::HeaderMap, target: Target, point: Option<&str>,
+) -> Result<(),Denied> {
+    let proof = InvoiceApplicant::verify(headers,pool).await.map_err(|_| deny())?;
+    let mut tx = pool.begin().await?;
+    let checked = resolve(&mut tx,&proof,target,point).await;
+    tx.rollback().await?;
+    checked?;
+    Err(deny())
+}
+
+#[cfg(test)]
+#[path="invoice_lab_tests.rs"]
+mod tests;

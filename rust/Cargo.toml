@@ -7,6 +7,8 @@ default-run = "billing-read"
 
 [features]
 lab = []
+# QA scope only. This cannot select the native client.
+lab-multi = ["lab"]
 
 [dependencies]
 httparse = "1"

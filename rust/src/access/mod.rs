@@ -1,6 +1,8 @@
 //! Preflight for trusted handlers. This is neither an issuance endpoint nor
 //! a reusable capability. Check again inside the allocating transaction.
 mod readiness;
+#[cfg(all(feature="lab",feature="lab-multi"))]
+pub(crate) mod invoice_lab;
 
 use crate::auth;
 use axum::http::HeaderMap;
