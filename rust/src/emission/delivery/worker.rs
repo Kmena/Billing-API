@@ -42,6 +42,8 @@ pub async fn run(pool: PgPool) -> Result<()> {
 mod wake;
 #[cfg(all(feature="lab",feature="lab-multi"))]
 mod scoped;
+#[cfg(all(feature="lab",feature="lab-multi"))]
+mod observation;
 
 // A legacy request always keeps its original company authorization. A
 // scoped LAB request owns a fresh, locked decision until the last fence.
@@ -416,6 +418,8 @@ fn t09_only_preparation_has_a_longer_slot() {
 async fn tick(
     pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, control: &mut Control,
 ) -> Result<bool> {
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    let mut slot_trace=observation::Slot::offer(owner,company);
     // Never leave an advisory lock waiter in PostgreSQL after local
     // cancellation. Each failed attempt releases its transaction and pool
     // connection before sleeping. Contention is not a successful empty poll.
@@ -448,6 +452,8 @@ async fn tick(
     let claim=CLAIM;
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let claim=if scoped::active() {scoped::CLAIM_V2} else {claim};
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    slot_trace.reason("claim_error");
     let Some(row) = sqlx::query(claim)
         .bind(company)
         .bind(route().ok_or_else(blocked)?)
@@ -455,6 +461,8 @@ async fn tick(
         .fetch_optional(&mut *tx)
         .await?
     else {
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        slot_trace.reason("no_row");
         tx.commit().await?;
         return Ok(false);
     };
@@ -462,6 +470,8 @@ async fn tick(
     let old = row.try_get::<bool, _>("too_old")?;
     let terminal = row.try_get::<bool, _>("terminal")?;
     let mut job = Job::from(row, owner)?;
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    slot_trace.claim(&job);
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let approval=if scoped::active() {
         if job.doc.target.company!=company {return Err(blocked());}
@@ -478,6 +488,8 @@ async fn tick(
         job.policy["single"] = json!(true)
     }
     if terminal {
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        slot_trace.reason("terminal");
         sqlx::query("UPDATE fiscal_attempts SET result='TERMINAL',finished_at=clock_timestamp() WHERE job_id=$1 AND finished_at IS NULL")
           .bind(job.id).execute(&mut *tx).await?;
         sqlx::query("UPDATE fiscal_jobs SET result='TERMINAL',owner_id=NULL,lease_until=NULL,resolved_at=now() WHERE id=$1")
@@ -486,6 +498,8 @@ async fn tick(
         return Ok(true);
     }
     if expired {
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        slot_trace.reason("expired_lease");
         job.version -= 1;
         job.attempt -= 1;
         let out = job.ambiguous("ERROR_LEASE_EXPIRED", 0);
@@ -503,6 +517,8 @@ async fn tick(
         .ok_or_else(blocked)?;
     let over = i64::from(job.attempt) > limit;
     if old || over || blocked_post {
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        slot_trace.reason(if old {"age"} else if over {"phase_limit"} else {"post_blocked"});
         provider.discard(&job, job.token);
         finish(
             pool,
@@ -526,6 +542,8 @@ async fn tick(
             credentials(&mut tx,job.doc).await.ok().and_then(|name|env::var(name).ok())
         };
         if raw.as_deref().and_then(|secret|provider.token(&job,secret)).is_none(){
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            slot_trace.reason("token_unavailable");
             sqlx::query("UPDATE fiscal_jobs SET phase='TOKEN',continuation='VALIDATE' WHERE id=$1")
                 .bind(job.id).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -547,6 +565,8 @@ async fn tick(
                        AND a.phase='VALIDATE' AND a.result='VALIDATED' AND a.http_status IN (400,404))")
             .bind(job.id).bind(job.version).bind(route()).execute(&mut *tx).await?;
         if reserved.rows_affected()!=1 {
+            #[cfg(all(feature="lab",feature="lab-multi"))]
+            slot_trace.reason("reservation_guard");
             finish(pool,tx,&job,Outcome::review("ERROR_RESERVATION"),Completion::Local).await?;
             return Ok(true)
         }
@@ -577,13 +597,19 @@ async fn tick(
     // fence the entire phase even if termination arrives during transport.
     if control.stopping() {
         tx.rollback().await?;
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        slot_trace.reason("shutdown");
         return Ok(false);
     }
     #[cfg(all(feature="lab",feature="lab-multi"))]
     if let Some(scope)=&approval {
         if scope!=&scoped::approve(&mut tx,&job).await? {return Err(blocked());}
     }
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    slot_trace.committing();
     tx.commit().await?;
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    slot_trace.reserved();
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let execution=if let Some(scope)=approval {
         async {
@@ -622,9 +648,13 @@ async fn tick(
         }
     };
     let authenticated = out.code == "AUTHENTICATED";
+    #[cfg(all(feature="lab",feature="lab-multi"))]
+    let phase_result=out.code;
     let terminal = out.next.is_empty();
     let tx = pool.begin().await?;
     if finish(pool, tx, &job, out, Completion::Owned).await? {
+        #[cfg(all(feature="lab",feature="lab-multi"))]
+        slot_trace.finished(phase_result);
         if authenticated || terminal {
             provider.discard(&job, job.token)
         }

@@ -102,9 +102,13 @@ async fn step(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, ti
     if let Some(last)=cursor {
         let start=Instant::now();
         let Some((issuer,ms))=scoped::turn(pool,company,*last).await? else {
+            observation::wait(owner,None,start.elapsed());
             return Ok(Step::Wait(start+EMPTY_SWEEP));
         };
-        if let Some(until)=deadline(start,Some(ms)) {return Ok(Step::Wait(until));}
+        if let Some(until)=deadline(start,Some(ms)) {
+            observation::wait(owner,Some(ms),start.elapsed());
+            return Ok(Step::Wait(until));
+        }
         // A missed SKIP LOCKED opportunity still advances the in-memory
         // turn so an unavailable issuer cannot starve the following ones.
         *last=issuer;

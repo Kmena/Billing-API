@@ -98,6 +98,8 @@ if "BILLING_LAB_SCOPE" in os.environ:
     if role not in ("api","worker") or os.environ["BILLING_LAB_SCOPE"] != "ba01-scope":
         sys.exit("LAB_SCOPE_CONFIG")
     env["BILLING_LAB_SCOPE"] = "ba01-scope"
+    if role == "worker" and os.environ.get("BILLING_LAB_SLOT_TRACE") == "1":
+        env["BILLING_LAB_SLOT_TRACE"] = "1"
 if role == "standalone":
     fault = os.environ.get("BILLING_LAB_WORKER_FAULT", "off")
     if fault not in ("off", "usr1"):

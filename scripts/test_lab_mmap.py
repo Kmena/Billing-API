@@ -44,8 +44,10 @@ class LabPath(PurePosixPath):
 
 
 class MmapTest(unittest.TestCase):
-    def launch(self, mode, role="worker", error=None, wake=None, prepare=None, fault=None, scope=None):
+    def launch(self, mode, role="worker", error=None, wake=None, prepare=None, fault=None, scope=None, trace=None):
         host = {THRESHOLD: "1", "GLIBC_TUNABLES": "ignored", "MALLOC_ARENA_MAX": "1"}
+        if trace is not None:
+            host["BILLING_LAB_SLOT_TRACE"] = trace
         if scope is not None:
             host["BILLING_LAB_SCOPE"] = scope
         if fault is not None:
@@ -89,6 +91,18 @@ class MmapTest(unittest.TestCase):
         self.assertEqual(baseline["USE_REAL_HACIENDA"], "false")
         self.assertEqual(self.launch("128k"), {**baseline, THRESHOLD: "131072"})
         self.assertEqual(self.launch("default"), baseline)
+
+    def test_slot_trace_only_for_explicit_lab_worker(self):
+        flag = "BILLING_LAB_SLOT_TRACE"
+        base = self.launch(None, scope="ba01-scope")
+        self.assertNotIn(flag, base)
+        self.assertEqual(self.launch(None, scope="ba01-scope", trace="1"), {**base, flag:"1"})
+        for value in ("", "yes", "on", "1 ", "2", "0", None):
+            self.assertEqual(base, self.launch(None, scope="ba01-scope", trace=value))
+        for role in ("worker", "init"):
+            self.assertNotIn(flag, self.launch(None, role, trace="1"))
+        self.launch(None, "standalone", "LAB_SCOPE_CONFIG", scope="ba01-scope", trace="1")
+        self.launch(None, "api", "LAB_SCOPE_CONFIG", scope="bad", trace="1")
 
     def test_invoice_scope_is_explicit_on_separate_api_and_worker_only(self):
         name = "BILLING_LAB_SCOPE"
