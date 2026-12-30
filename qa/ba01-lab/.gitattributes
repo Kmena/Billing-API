@@ -1,3 +1,7 @@
 reads.sql text eol=lf
 reads.rs text eol=lf
 custody.rs text eol=lf
+worker.rs text eol=lf
+multi.sql -text
+eligible-multi.sql -text
+rotate.sql -text
