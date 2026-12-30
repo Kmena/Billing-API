@@ -3,6 +3,7 @@ rust/migrations/040[123]_*.sql text eol=crlf
 rust/migrations/0601_*.sql text eol=crlf
 rust/migrations/070[12]_*.sql text eol=crlf
 rust/migrations/070[345]_*.sql -text
+rust/migrations/0706_worker_wake.sql -text
 rust/bootstrap/** -text
 rust/vt02/vt02.rs -text
 rust/vt03/*.rs -text
