@@ -1,2 +1,3 @@
 reads.sql text eol=lf
 reads.rs text eol=lf
+custody.rs text eol=lf
