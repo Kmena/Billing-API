@@ -1,5 +1,7 @@
 # Billing Rust en Docker para integración local
 
+En la rama BA-01, seguí primero la [instalación de BA-01](BA01-INSTALACION.md). Esta referencia conserva el nombre histórico RF-01. Sus opciones de BA-01 requieren el clon indicado a continuación y solo se aplican al laboratorio.
+
 Esta instalación crea una empresa ficticia, una clave M2M propia y un simulador TLS. Permite integrar un backend sin disponer de una cuenta de Hacienda. No necesita los repositorios, volúmenes ni credenciales de otro equipo.
 
 ## Primer arranque
@@ -7,7 +9,7 @@ Esta instalación crea una empresa ficticia, una clave M2M propia y un simulador
 Instalá Git y Docker con contenedores Linux y Compose v2 reciente. En Windows usá Docker Desktop con WSL 2. La primera compilación necesita internet para descargar imágenes y dependencias. La operación fiscal del laboratorio queda en una red interna.
 
 ```sh
-git clone --single-branch --branch qubix/billing-rf01 https://github.com/Kmena/Billing-API.git billing-rust
+git clone --single-branch --branch qubix/billing-ba01 https://github.com/Kmena/Billing-API.git billing-rust
 cd billing-rust
 docker compose up -d --build --wait
 docker compose ps -a

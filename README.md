@@ -1,47 +1,35 @@
-# Billing Rust · RF-01
+# Billing Rust · BA-01
 
-Conector fiscal de Costa Rica para aplicaciones que emiten comprobantes o registran la decisión del comprador. El backend consumidor define la operación. Billing autoriza, numera, genera XML 4.4, firma, gestiona la entrega y conserva la respuesta.
+Conector fiscal de Costa Rica. La aplicación consumidora decide la operación comercial. Billing autoriza la solicitud, asigna numeración, genera y firma el XML 4.4, procesa la entrega y conserva los documentos y la respuesta fiscal.
 
-| Para empezar | Contenido |
+**Punto de control del desarrollo monoempresa.** La ronda BA-01 acreditó en Hacienda STAG dos facturas electrónicas, cuatro tiquetes, dos notas de crédito y una nota de débito. El cierre se limita a los escenarios probados. Las autorizaciones de la ronda se consumieron. Producción permanece bloqueada.
+
+| Objetivo | Guía |
 |---|---|
-| [Laboratorio Docker](docs/RF01-DOCKER.md) | Arranque desde cero, empresa sintética, M2M y ejemplo de integración con simulador TLS. |
-| [BA-01 · Perfiles privados](docs/BA01-LAB.md) | Minimal, Standard, Distributed y candidata multiempresa para un clon sintético ya aprovisionado. |
-| [Arquitectura y operación](docs/RF01-ARQUITECTURA.md) | Puertos, Nginx, API, PostgreSQL, workers, almacenamiento, recuperación y diagramas. |
-| [Integración de un backend](docs/RF01-INTEGRACION.md) | Permisos, contrato v1, ejemplos JSON, idempotencia, estados y descarga de XML. |
-| [Desarrollo y pruebas](rust/README.md) | Perfiles de compilación, recursos y límites del laboratorio. |
+| Levantar un entorno local desde este clon | [Instalación BA-01](docs/BA01-INSTALACION.md) |
+| Entender roles, puertos, eventos, cola, seguridad y recuperación | [Arquitectura BA-01](docs/BA01-ARQUITECTURA.md) |
+| Integrar un backend y consultar los contratos v1 | [Secuencia de integración](docs/BA01-ARQUITECTURA.md#integrar-una-aplicación) y [referencia v1 de RF-01](docs/RF01-INTEGRACION.md) |
+| Comparar Minimal, Standard, Distributed y LAB multiempresa | [Perfiles privados](docs/BA01-LAB.md) |
+| Trabajar con Cargo y las pruebas | [Desarrollo en Rust](rust/README.md) |
 
-## Arranque rápido con Docker Compose
+## Elegir el entorno
 
-Con Docker Linux y Compose v2, desde la raíz del clon:
+- **Clon Git.** Usá la etiqueta `ba01-mono-stag-checkpoint` para reproducir el punto de control con la documentación, o la rama `qubix/billing-ba01` para editar. El [Compose base](compose.yaml) construye el perfil `lab`, crea una empresa ficticia y usa exclusivamente el simulador TLS. Sirve para integrar una aplicación sin cuenta fiscal. La primera compilación necesita imágenes y dependencias públicas.
+- **Candidata privada `ba01-mono-stag-rc.1`.** El ZIP se distribuye por separado. Contiene la imagen Release monoempresa basada en `57346dc`, anterior al commit de esta documentación. [Cómo verificar la entrega](docs/BA01-INSTALACION.md#verificar-la-candidata-privada). No incluye activación fiscal, bases de datos ni material de emisor.
+- **RF-01.** La etiqueta histórica `rf01-stag-r2` y las guías [Docker](docs/RF01-DOCKER.md) y [arquitectura](docs/RF01-ARQUITECTURA.md) pertenecen al punto de referencia anterior. Para reproducir BA-01, usá la rama y los comandos de esta guía. No necesitás el árbol NestJS ni Prisma para ejecutar Billing Rust.
 
-```sh
-docker compose up -d --build --wait
-docker compose run --rm --no-deps -T client
-```
+## Primer recorrido local
 
-El primer comando prepara el laboratorio y publica Nginx en [127.0.0.1:8080](http://127.0.0.1:8080/health/ready). El segundo procesa una FE **ficticia** por el simulador, comprueba idempotencia y descarga ambos XML. No requiere cuenta fiscal. Para detenerlo conservando datos usá `docker compose down`. Consultá [la guía de Docker](docs/RF01-DOCKER.md) para conectar tu aplicación.
-
-## Alcance verificable
-
-El punto de referencia `rf01-stag-r2` acredita FE gravada, TE sin receptor, NC total y ND sobre FE en STAG. Las rondas posteriores de la rama acreditaron TE identificado, NC parcial y dos TE avanzados. Los mensajes receptores 05, 06 y 07 tienen evidencia de laboratorio independiente. Las correcciones sobre TE siguen bloqueadas. Ninguna autorización de STAG se incluye en el paquete.
-
-## Comprobación local sin emitir
-
-Desde la raíz, con Docker Linux, construir la imagen de desarrollo y ejecutar pruebas unitarias sin acceso a la red. La construcción descarga herramientas y dependencias. No requiere una cuenta fiscal, PostgreSQL ni un certificado.
+Desde la raíz de un clon limpio, con Docker Linux y Compose v2, elegí un nombre de proyecto nuevo. El ejemplo publica solo Nginx en `127.0.0.1:8080`.
 
 ```sh
-docker build -t billing-rust-qa .
-docker run --rm --network none billing-rust-qa cargo test --offline --locked --lib
-docker run --rm --network none billing-rust-qa cargo test --offline --locked --lib --features lab
+docker compose -p ba01-local up -d --build --wait
+docker compose -p ba01-local ps -a
+docker compose -p ba01-local run --rm --no-deps -T client
 ```
 
-La imagen contiene compilador y recursos para QA. El [Compose de Qx-Suite](compose.qubix.yaml) solo proporciona PostgreSQL sintético para pruebas aisladas. Consultar las guías antes de preparar un entorno de servicio.
+El último comando crea **una FE sintética por ejecución**, comprueba su idempotencia, consulta el resultado simulado y coteja ambos XML. Para leer una FE ya creada sin generar otra, seguí [la comprobación por identificador](docs/BA01-INSTALACION.md#comprobar-el-laboratorio). Para detener el entorno conservando volúmenes, esperá a que no queden trabajos en curso y ejecutá `docker compose -p ba01-local down`.
 
-## Estructura
+## Límites
 
-- [API y worker](rust/src/) con [Nginx](rust/delivery.conf) y [política de proxy](rust/proxy.inc).
-- [Esquema base y perfiles fiscales](rust/bootstrap/), [migraciones SQLx](rust/migrations/) y [firma](rust/signing/). Conservar los finales de línea fijados en Git.
-- [Aprovisionamiento](rust/examples/fiscal_setup.rs) y [pruebas de Rust](rust/tests/).
-- [Fuentes fijadas](rust/build.rs) de VT02 y VT03 necesarias durante la compilación.
-
-Esta rama se puede compilar sin el árbol histórico de NestJS y Prisma. El punto anterior y los ensayos comparativos siguen disponibles en la etiqueta `rf01-stag-r2`. Para consultarlos por separado, usar `git worktree add --detach ../billing-referencia refs/tags/rf01-stag-r2`. La etiqueta conserva código y documentación, nunca una autorización para reenviar comprobantes.
+Los mensajes receptores tienen evidencia de laboratorio independiente y quedan fuera de la acreditación real monoempresa. Las correcciones de tiquetes siguen bloqueadas. El perfil multiempresa requiere su propio catálogo sintético. La aceptación de los nueve comprobantes no acredita capacidad de carga, uso de múltiples empresas reales ni homologación productiva.
