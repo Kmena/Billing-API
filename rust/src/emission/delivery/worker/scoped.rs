@@ -22,7 +22,7 @@ pub(super) fn active()->bool {
     env::var_os("BILLING_LAB_SCOPE").is_some()
 }
 
-fn enabled()->bool {
+pub(super) fn enabled()->bool {
     invoice_lab::enabled() && route()==Some("SIMULATOR_TLS") && simulation()
         && env::var("BILLING_PROCESS").as_deref()==Ok("worker")
 }
@@ -64,6 +64,21 @@ pub(super) struct Approval {
 }
 
 pub(super) async fn approve(tx:&mut Tx<'_>,j:&Job)->Result<Approval> {
+    provisional(tx,j,false).await?.ok_or_else(blocked)
+}
+
+// Only an absent authorization accompanied by proof of a known suspension
+// can be deferred. Neither SQL nor integrity failures map to this variant.
+async fn absent(tx:&mut Tx<'_>,j:&Job,live:bool)->Result<Option<Approval>>{
+    if !live || !enabled() {return Err(blocked());}
+    let status:Vec<bool>=sqlx::query_scalar(include_str!("denial.sql"))
+        .bind(j.id).bind(j.actor).bind(j.doc.id).bind(j.doc.tenant)
+        .bind(j.doc.target.company).bind(&j.sequence).bind(&j.clave)
+        .fetch_all(&mut **tx).await?;
+    if status.as_slice()==[true] {Ok(None)} else {Err(blocked())}
+}
+
+pub(super) async fn provisional(tx:&mut Tx<'_>,j:&Job,live:bool)->Result<Option<Approval>> {
 lab_span!("approve");
     if !enabled() || permitted(j.doc.target.company) || j.mr() || !j.single() || j.doc.kind!=Kind::Invoice
         || !matches!(j.phase.as_str(),"TOKEN"|"VALIDATE"|"POST"|"QUERY")
@@ -73,18 +88,21 @@ lab_span!("approve");
         return Err(blocked());
     }
     let point=&j.sequence[..8];
-    let grant=invoice_lab::worker_scope(tx,j.id,j.actor,j.doc.target,point).await?;
+    let Some(grant)=invoice_lab::worker_scope(tx,j.id,j.actor,j.doc.target,point).await? else {
+        return absent(tx,j,live).await;
+    };
     if grant.tenant!=j.doc.tenant {return Err(blocked());}
     let row=lab_probe!("approve.proof",fetch_optional, sqlx::query_as::<_,(String,String,String,Uuid,Value)>(include_str!("approval.sql"))
         .bind(j.id).bind(j.actor).bind(j.correlation).bind(&j.phase).bind(&j.policy)
         .bind(j.doc.id).bind(j.doc.tenant).bind(j.doc.target.company).bind(grant.point)
         .bind(grant.association).bind(grant.consumer).bind(&j.sequence).bind(&j.clave)
         .bind(&j.signed).fetch_optional(&mut **tx).await)?.ok_or_else(blocked)?;
-    if !invoice_lab::candidate(j.doc.target,true,"invoices",&row.0)
-        || grant!=invoice_lab::worker_scope(tx,j.id,j.actor,j.doc.target,point).await? {
-        return Err(blocked());
-    }
-    Ok(Approval{grant,reference:row.1,fingerprint:row.2,certificate:row.3,revisions:row.4})
+    if !invoice_lab::candidate(j.doc.target,true,"invoices",&row.0) {return Err(blocked());}
+    let Some(current)=invoice_lab::worker_scope(tx,j.id,j.actor,j.doc.target,point).await? else {
+        return absent(tx,j,live).await;
+    };
+    if grant!=current {return Err(blocked());}
+    Ok(Some(Approval{grant,reference:row.1,fingerprint:row.2,certificate:row.3,revisions:row.4}))
 }
 
 impl Approval {

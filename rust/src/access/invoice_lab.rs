@@ -45,14 +45,14 @@ async fn snapshot(
     tx: &mut Tx<'_>, proof: &InvoiceApplicant<'_>, target: Target, point: Option<&str>,
     read_only: bool,
 ) -> Result<Resolution, Denied> {
-    actor_snapshot(tx,proof.id(),target,point,read_only,false).await
+    actor_snapshot(tx,proof.id(),target,point,read_only,false).await?.ok_or_else(deny)
 }
 
 // Only a durable v2 submission, never caller-provided header fields. Check
 // the actor-to-job link independently before resolving its locked grant.
 pub(crate) async fn worker_scope(
     tx:&mut Tx<'_>, job:Uuid, actor:Uuid, target:Target, point:&str,
-) -> Result<Resolution,Denied> {
+) -> Result<Option<Resolution>,Denied> {
 lab_span!("scope.worker");
     if !enabled() || !matches!(target.environment,Environment::Sandbox)
         || env::var("BILLING_PROCESS").as_deref()!=Ok("worker") { return Err(deny()); }
@@ -67,23 +67,26 @@ lab_span!("scope.worker");
           AND 'transport'=ANY(g.operations) AND 'emit'=ANY(g.operations)
           AND 'read_own'=ANY(g.operations) AND 'invoices:read'=ANY(k.scopes))")
         .bind(job).bind(actor).bind(target.company).fetch_one(&mut **tx).await)?;
-    if !linked {return Err(deny());}
+    if !linked {return Ok(None);}
     actor_snapshot(tx,actor,target,Some(point),false,true).await
 }
 
 async fn actor_snapshot(
     tx:&mut Tx<'_>, actor:Uuid, target:Target, point:Option<&str>, read_only:bool,worker:bool,
-) -> Result<Resolution,Denied> {
+) -> Result<Option<Resolution>,Denied> {
     let rows = lab_probe!("scope.actor",fetch_all, sqlx::query_as::<_, (Uuid,Uuid,Uuid,Uuid,i64,Value)>(include_str!("invoice_lab.sql"))
         .bind(actor).bind(target.company).bind(point)
         .bind(if read_only { Operation::ReadInvoiceIdentity.policy().1 } else { Operation::Invoice.policy().1 })
         .bind(read_only)
         .fetch_all(&mut **tx).await)?;
+    // No match is distinct from a query error or ambiguous ownership.
+    // Only the provisional LAB worker may seek a positive local denial.
+    if worker && rows.is_empty() {return Ok(None);}
     let [row] = rows.as_slice() else { return Err(deny()); };
-    Ok(Resolution {
+    Ok(Some(Resolution {
         actor, company: target.company, tenant: row.0, read_only, worker,
         consumer: row.1, association: row.2, point: row.3, version: row.4, revisions: row.5.clone(),
-    })
+    }))
 }
 
 pub(crate) async fn resolve(

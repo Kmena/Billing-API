@@ -22,7 +22,7 @@ pub(super) fn configured() -> Result<bool> {
 }
 
 pub(super) async fn run(
-    pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, control: &mut Control,
+    pool: &PgPool, provider: &WorkerProvider, owner: Uuid, company: Uuid, control: &mut Control,
 ) -> Result<()> {
     let event_mode = configured()?;
     let health = format!("billing_sandbox_{}", company.simple());
@@ -145,7 +145,7 @@ async fn step(pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, ti
     }
 }
 
-async fn pulse(pool: &PgPool, channel: &str, instance: &str, next: &mut Instant, control: &Control) {
+pub(super) async fn pulse(pool: &PgPool, channel: &str, instance: &str, next: &mut Instant, control: &Control) {
     if Instant::now() >= *next {
         let signal = sqlx::query("SELECT pg_notify($1,$2)")
             .bind(channel)
@@ -163,7 +163,7 @@ async fn pulse(pool: &PgPool, channel: &str, instance: &str, next: &mut Instant,
 
 // A slow read consumes the original budget. Never delay a due scan for
 // the heartbeat or let its completion reset the deadline.
-async fn wait_for_work(
+pub(super) async fn wait_for_work(
     rx: &mut watch::Receiver<()>, until: Instant, pulse_at: Instant,
 ) -> Result<bool> {
     let now = Instant::now();
@@ -196,7 +196,7 @@ async fn wait_for_work(
 }
 
 async fn drive(
-    pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, health: &str,
+    pool: &PgPool, provider: &WorkerProvider, owner: Uuid, company: Uuid, health: &str,
     mut notices: Option<watch::Receiver<()>>, control: &mut Control,
 ) -> Result<()> {
     // Separate public process identity. No lease owner on the wire.
@@ -204,6 +204,12 @@ async fn drive(
     let mut next = Instant::now();
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let mut cursor=if scoped::active() {Some(scoped::recover(pool).await?)} else {None};
+    #[cfg(feature="lab-multi")]
+    if live::configured()? {
+        if cursor.is_none() || !permitted(company) {return Err(blocked());}
+        return live::drive(pool,provider,owner,company,control,health,
+            notices.as_mut().ok_or_else(blocked)?).await;
+    }
     let mut first = true;
     let mut retry = 100;
     loop {

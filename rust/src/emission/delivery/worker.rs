@@ -12,8 +12,13 @@ pub use preflight::preflight_read_only;
 
 use crate::runtime::Control;
 
+#[cfg(feature="lab-multi")]
+type WorkerProvider=std::sync::Arc<Provider>;
+#[cfg(not(feature="lab-multi"))]
+type WorkerProvider=Provider;
+
 pub(crate) struct Processor {
-    provider: Provider,
+    provider: WorkerProvider,
     company: Uuid,
 }
 
@@ -26,7 +31,11 @@ impl Processor {
             return Err(blocked());
         }
         wake::configured()?;
-        Ok(Self { provider, company })
+        #[cfg(feature="lab-multi")]
+        live::configured()?;
+        #[cfg(not(feature="lab-multi"))]
+        if env::var_os("BILLING_LAB_ADMISSION").is_some() {return Err(blocked());}
+        Ok(Self { provider:provider.into(), company })
     }
 
     pub(crate) async fn drive(&self, pool: &PgPool, mut control: Control) -> Result<()> {
@@ -42,6 +51,8 @@ pub async fn run(pool: PgPool) -> Result<()> {
 mod wake;
 #[cfg(all(feature="lab",feature="lab-multi"))]
 mod scoped;
+#[cfg(all(feature="lab",feature="lab-multi"))]
+mod live;
 #[cfg(all(feature="lab",feature="lab-multi"))]
 mod observation;
 
@@ -419,6 +430,15 @@ fn t09_only_preparation_has_a_longer_slot() {
 async fn tick(
     pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, control: &mut Control,
 ) -> Result<bool> {
+    tick_inner(pool,provider,owner,company,control,
+        #[cfg(feature="lab-multi")] None,
+    ).await
+}
+
+async fn tick_inner(
+    pool: &PgPool, provider: &Provider, owner: Uuid, company: Uuid, control: &mut Control,
+    #[cfg(feature="lab-multi")] mut selected:Option<live::Selection>,
+) -> Result<bool> {
 lab_span!("tick");
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let mut slot_trace=observation::Slot::offer(owner,company);
@@ -430,6 +450,12 @@ lab_span!("tick");
     let mut retry = 100;
     let mut tx = loop {
         if control.stopping() { return Ok(false); }
+        #[cfg(feature="lab-multi")]
+        if let Some(choice)=&mut selected {
+            // In this branch the coordinator holds *both* admission locks
+            // and the local permit. They are never inferred from a hint.
+            break choice.take_transaction()?;
+        }
         let mut candidate = lab_probe!("begin.admission",op, pool.begin().await)?;
         let acquired: bool = lab_probe!("lock.issuer",fetch_one, sqlx::query_scalar(
             "SELECT pg_try_advisory_xact_lock(hashtextextended($1,7))",
@@ -458,12 +484,18 @@ lab_span!("tick");
     let claim=if scoped::active() {scoped::CLAIM_V2} else {claim};
     #[cfg(all(feature="lab",feature="lab-multi"))]
     slot_trace.reason("claim_error");
-    let Some(row) = lab_probe!("claim",fetch_optional, sqlx::query(claim)
+    #[cfg(feature="lab-multi")]
+    let claim=if selected.is_some() {live::CLAIM} else {claim};
+    let query=sqlx::query(claim)
         .bind(company)
         .bind(route().ok_or_else(blocked)?)
-        .bind(approved_order())
-        .fetch_optional(&mut *tx)
-        .await)?
+        .bind(approved_order());
+    #[cfg(feature="lab-multi")]
+    let query=if let Some(s)=selected.as_ref() {
+        let h=s.permit.hint();
+        query.bind(h.job).bind(s.version).bind(&s.phase).bind(h.application).bind(live::CAP)
+    } else {query};
+    let Some(row) = lab_probe!("claim",fetch_optional, query.fetch_optional(&mut *tx).await)?
     else {
         #[cfg(all(feature="lab",feature="lab-multi"))]
         slot_trace.reason("no_row");
@@ -474,6 +506,8 @@ lab_span!("tick");
     let old = row.try_get::<bool, _>("too_old")?;
     let terminal = row.try_get::<bool, _>("terminal")?;
     let mut job = Job::from(row, owner)?;
+    #[cfg(feature="lab-multi")]
+    if let Some(s)=selected.as_ref() {s.check(&job)?;}
     #[cfg(all(feature="lab",feature="lab-multi"))]
     slot_trace.claim(&job);
     #[cfg(feature="lab-multi")]
@@ -481,7 +515,11 @@ lab_span!("tick");
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let approval=if scoped::active() {
         if job.doc.target.company!=company {return Err(blocked());}
-        Some(scoped::approve(&mut tx,&job).await?)
+        let Some(proof)=scoped::provisional(&mut tx,&job,selected.is_some()).await? else {
+            slot_trace.reason("deferred_authority");
+            return live::discard(tx.rollback()).await;
+        };
+        Some(proof)
     } else {None};
     if secure() {
         permit::job(&mut tx,job.id,job.doc.id,job.actor,job.mr()).await?;
@@ -609,7 +647,16 @@ lab_span!("tick");
     }
     #[cfg(all(feature="lab",feature="lab-multi"))]
     if let Some(scope)=&approval {
-        if scope!=&scoped::approve(&mut tx,&job).await? {return Err(blocked());}
+        if selected.is_some() {
+            if let Some(reason)=live::stop_reason(
+                scope,scoped::provisional(&mut tx,&job,true),control,
+            ).await? {
+                slot_trace.reason(reason);
+                return live::discard(tx.rollback()).await;
+            }
+        } else if scope!=&scoped::approve(&mut tx,&job).await? {
+            return Err(blocked());
+        }
     }
     #[cfg(all(feature="lab",feature="lab-multi"))]
     slot_trace.committing();
@@ -618,6 +665,8 @@ lab_span!("tick");
     slot_trace.reserved();
     #[cfg(feature="lab-multi")]
     crate::activation::point("reserved");
+    #[cfg(feature="lab-multi")]
+    if let Some(s)=&mut selected {s.admitted();}
     #[cfg(all(feature="lab",feature="lab-multi"))]
     let execution=if let Some(scope)=approval {
         async {

@@ -100,6 +100,11 @@ if "BILLING_LAB_SCOPE" in os.environ:
     env["BILLING_LAB_SCOPE"] = "ba01-scope"
     if role == "worker" and os.environ.get("BILLING_LAB_SLOT_TRACE") == "1":
         env["BILLING_LAB_SLOT_TRACE"] = "1"
+if "BILLING_LAB_ADMISSION" in os.environ:
+    if (role != "worker" or "BILLING_LAB_SCOPE" not in env
+            or os.environ["BILLING_LAB_ADMISSION"] != "2"):
+        sys.exit("LAB_ADMISSION_CONFIG")
+    env["BILLING_LAB_ADMISSION"] = "2"
 for name in ("BILLING_LAB_ACT_TRACE", "BILLING_LAB_JOIN_ONE", "BILLING_LAB_API_JOIN_ONE"):
     if name in os.environ:
         if "BILLING_LAB_SCOPE" not in env or os.environ[name] != "1":

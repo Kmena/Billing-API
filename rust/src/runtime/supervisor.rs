@@ -78,6 +78,7 @@ impl Progress {
     }
 }
 
+#[cfg_attr(feature="lab-multi", derive(Clone))]
 pub(crate) struct Control {
     halt: watch::Receiver<bool>,
     progress: Arc<Progress>,
