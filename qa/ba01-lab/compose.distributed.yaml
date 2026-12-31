@@ -1,0 +1,12 @@
+# Separate roles on one isolated host, sharing one artifact volume.
+# Layer over compose.yaml and compose.private.yaml only.
+name: ba01-check-distributed
+services:
+  billing-api:
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+  worker:
+    scale: 1
+  nginx:
+    scale: 1

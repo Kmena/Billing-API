@@ -1,0 +1,16 @@
+# Requires compose.standalone.yaml and compose.private.yaml.
+# Health probes only. No edge or routed traffic in this topology.
+name: ba01-check-minimal
+services:
+  billing-api:
+    cpus: 4
+    mem_limit: 5g
+    memswap_limit: 5g
+    environment:
+      BILLING_WORKER_WAKE: events
+      BILLING_LAB_WORKER_FAULT: "off"
+  nginx:
+    scale: 0
+  client:
+    scale: 0
+    command: ["python3", "-IB", "-c", "raise SystemExit(1)"]

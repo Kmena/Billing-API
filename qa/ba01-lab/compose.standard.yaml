@@ -1,0 +1,12 @@
+# Requires compose.standalone.yaml and compose.private.yaml.
+name: ba01-check-standard
+services:
+  billing-api:
+    cpus: 3.5
+    mem_limit: 4g
+    memswap_limit: 4g
+    environment:
+      BILLING_WORKER_WAKE: events
+      BILLING_LAB_WORKER_FAULT: "off"
+  nginx:
+    scale: 1

@@ -1,0 +1,50 @@
+# Isolated validation only. Do not add this overlay to the running lab.
+# Resolve all paths from the checkout's root compose.yaml.
+networks:
+  ingress:
+    internal: true
+
+services:
+  bootstrap:
+    build: !reset null
+    image: ba01-profile:lab
+  init:
+    image: ba01-profile:lab
+  db:
+    pull_policy: never
+    cpus: 2
+    cpuset: "0-5"
+    mem_limit: 3g
+    memswap_limit: 3g
+  nginx:
+    pull_policy: never
+    networks: !override [lab]
+    ports: !reset []
+    cpus: 0.5
+    cpuset: "0-5"
+    mem_limit: 1g
+    memswap_limit: 1g
+  vt04-sim: &support
+    image: ba01-profile:lab
+    cpus: 1
+    cpuset: "6-7"
+    mem_limit: 1g
+    memswap_limit: 1g
+  client:
+    <<: *support
+  billing-api:
+    image: ba01-profile:lab
+    scale: 1
+    cpuset: "0-5"
+    environment:
+      BILLING_LAB_MMAP: default
+      BILLING_LAB_PREPARE: atomic
+  worker:
+    image: ba01-profile:lab
+    cpus: 1.5
+    cpuset: "0-5"
+    mem_limit: 2g
+    memswap_limit: 2g
+    environment:
+      BILLING_LAB_MMAP: default
+      BILLING_WORKER_WAKE: events
