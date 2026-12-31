@@ -105,6 +105,10 @@ if "BILLING_LAB_ADMISSION" in os.environ:
             or os.environ["BILLING_LAB_ADMISSION"] != "2"):
         sys.exit("LAB_ADMISSION_CONFIG")
     env["BILLING_LAB_ADMISSION"] = "2"
+if "BILLING_LAB_LOCAL_SLOTS" in os.environ:
+    if "BILLING_LAB_ADMISSION" not in env or os.environ["BILLING_LAB_LOCAL_SLOTS"] != "1":
+        sys.exit("LAB_LOCAL_SLOTS_CONFIG")
+    env["BILLING_LAB_LOCAL_SLOTS"] = "1"
 for name in ("BILLING_LAB_ACT_TRACE", "BILLING_LAB_JOIN_ONE", "BILLING_LAB_API_JOIN_ONE"):
     if name in os.environ:
         if "BILLING_LAB_SCOPE" not in env or os.environ[name] != "1":

@@ -20,15 +20,31 @@ fn option(flag:Option<&str>,allowed:bool)->Result<bool>{
     }
 }
 
-pub(super) fn configured()->Result<bool>{
-    let flag=env::var_os(SCOPE);
-    if flag.is_none(){return Ok(false);}
-    option(Some(flag.as_ref().and_then(|s|s.to_str()).ok_or_else(blocked)?),
-        scoped::active() && scoped::enabled() && wake::configured()?)
+// A local cap can only restrict a previously enabled multi-issuer process.
+// Never bind it to the SQL capacity checks shared with other replicas.
+fn profile(flag:Option<&str>,local:Option<&str>,allowed:bool)->Result<Option<usize>>{
+    match (option(flag,allowed)?,local){
+        (false,None)=>Ok(None),
+        (true,None)=>Ok(Some(CAP as usize)),
+        (true,Some("1"))=>Ok(Some(1)),
+        _=>Err(blocked()),
+    }
 }
 
-fn capacity()->Result<Admission>{
-    let n=CAP as usize;
+fn configured_slots()->Result<Option<usize>>{
+    let read=|key:&str|env::var_os(key).map(|v|v.into_string().map_err(|_|blocked())).transpose();
+    let flag=read(SCOPE)?;
+    let local=read("BILLING_LAB_LOCAL_SLOTS")?;
+    let allowed=flag.is_some() && scoped::active() && scoped::enabled() && wake::configured()?;
+    profile(flag.as_deref(),local.as_deref(),allowed)
+}
+
+pub(super) fn configured()->Result<bool>{
+    Ok(configured_slots()?.is_some())
+}
+
+fn capacity(n:usize)->Result<Admission>{
+    if !(1..=CAP as usize).contains(&n){return Err(blocked());}
     // One charge per *whole* phase, including verification and publication.
     // The bounded queue stays in SQL. No token, XML or key enters a hint.
     Admission::new(Limits{slots:n,company:1,application:n,network:n,resources:[n;RESOURCES],
@@ -137,6 +153,7 @@ async fn plan(pool:&PgPool,company:Uuid,skip:&[Uuid],gate:&Admission)->Result<Pl
 }
 
 type Tasks=JoinSet<Result<bool>>;
+fn full(tasks:&Tasks,local:usize)->bool{tasks.len()>=local}
 fn complete(done:std::result::Result<Result<bool>,tokio::task::JoinError>,control:&Control)->bool{
     match done {
         Ok(Ok(_))=>true,
@@ -150,7 +167,7 @@ fn postpone(deferred:&mut Vec<Uuid>,retry:&mut Instant,issuer:Uuid,now:Instant){
 }
 
 async fn run(pool:&PgPool,provider:&WorkerProvider,owner:Uuid,company:Uuid,control:&mut Control,
-    health:&str,notices:&mut watch::Receiver<()>,gate:&Admission,tasks:&mut Tasks)->Result<()>{
+    health:&str,notices:&mut watch::Receiver<()>,gate:&Admission,tasks:&mut Tasks,local:usize)->Result<()>{
     let instance=Uuid::new_v4().to_string();
     let mut pulse_at=Instant::now();
     let mut deferred=Vec::<Uuid>::new();
@@ -161,7 +178,7 @@ async fn run(pool:&PgPool,provider:&WorkerProvider,owner:Uuid,company:Uuid,contr
         while let Some(result)=tasks.try_join_next(){
             if !complete(result,control){return Err(blocked());}
         }
-        if tasks.len()>=CAP as usize {
+        if full(tasks,local) {
             tokio::select!{
                 biased;
                 _=control.stopped()=>return Ok(()),
@@ -232,10 +249,15 @@ async fn run(pool:&PgPool,provider:&WorkerProvider,owner:Uuid,company:Uuid,contr
 
 pub(super) async fn drive(pool:&PgPool,provider:&WorkerProvider,owner:Uuid,company:Uuid,
     control:&mut Control,health:&str,notices:&mut watch::Receiver<()>)->Result<()>{
-    let gate=capacity()?;
+    let local=configured_slots()?.ok_or_else(blocked)?;
+    let gate=capacity(local)?;
     let mut tasks=Tasks::new();
-    eprintln!("billing: scoped LAB admission active (2 global, 1 per issuer)");
-    let mut result=run(pool,provider,owner,company,control,health,notices,&gate,&mut tasks).await;
+    if local==1 {
+        eprintln!("billing: scoped LAB admission active (2 global, 1 per issuer, 1 local)");
+    } else {
+        eprintln!("billing: scoped LAB admission active (2 global, 1 per issuer)");
+    }
+    let mut result=run(pool,provider,owner,company,control,health,notices,&gate,&mut tasks,local).await;
     gate.close();
     if result.is_err(){control.unavailable();}
     while let Some(done)=tasks.join_next().await {
@@ -248,6 +270,54 @@ pub(super) async fn drive(pool:&PgPool,provider:&WorkerProvider,owner:Uuid,compa
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn local_restriction_requires_an_enabled_worker(){
+        assert!(matches!(profile(None,None,true),Ok(None)));
+        assert!(matches!(profile(Some("2"),None,true),Ok(Some(2))));
+        assert!(matches!(profile(Some("2"),Some("1"),true),Ok(Some(1))));
+        assert!(profile(None,Some("1"),true).is_err());
+        assert!(profile(Some("1"),Some("1"),true).is_err());
+        assert!(profile(Some("2"),Some("1"),false).is_err());
+        for flag in ["","0","01","1 ","2","3","true"]{
+            assert!(profile(Some("2"),Some(flag),true).is_err());
+        }
+        assert!(capacity(0).is_err() && capacity(3).is_err());
+        assert_eq!(CAP,2);
+        assert!(SELECT.contains("count(*) >= $3"));
+        assert!(CLAIM.contains("active.lease_until>statement_timestamp()) < $8"));
+    }
+
+    #[tokio::test]
+    async fn one_local_permit_and_one_task_until_reaped(){
+        let local=profile(Some("2"),Some("1"),true).ok().flatten().unwrap();
+        let gate=capacity(local).ok().unwrap();
+        let (mut selected,rx)=held(&gate,1);
+        let mut tasks=Tasks::new();
+        let (release,wait)=oneshot::channel();
+        let (returned,free)=oneshot::channel();
+        tasks.spawn(async move{
+            selected.admitted();
+            wait.await.unwrap();
+            drop(selected);
+            returned.send(()).unwrap();
+            Ok(true)
+        });
+        rx.await.unwrap();
+        assert!(full(&tasks,local));
+        let other=hint(2,22);
+        assert!(matches!(gate.try_admit(other.due,&[other]),Err(Error::NoCapacity(_))));
+        assert_eq!(gate.occupancy().bytes,CHARGE);
+        release.send(()).unwrap();
+        free.await.unwrap();
+        assert_eq!(gate.occupancy().active,0);
+        assert!(full(&tasks,local));
+        assert!(!full(&tasks,CAP as usize));
+        assert!(matches!(tasks.join_next().await,Some(Ok(Ok(true)))));
+        assert!(!full(&tasks,local));
+        let (_next,_rx)=held(&gate,2);
+        assert_eq!(gate.occupancy().active,1);
+    }
 
     #[test]
     fn fail_closed_or_original_serial(){
@@ -276,7 +346,7 @@ mod tests{
         // Both interleavings use the real pre-commit decision, the same
         // shared control as the supervisor, and the coordinator's channel.
         for early in [true,false] {
-            let gate=capacity().ok().unwrap();
+            let gate=capacity(CAP as usize).ok().unwrap();
             let (halt,control)=Control::unmanaged();
             let (mut choice,admitted)=held(&gate,1);
             let (entered,inside)=oneshot::channel();
@@ -334,7 +404,7 @@ mod tests{
     #[tokio::test]
     async fn local_denial_does_not_restart_a_healthy_replica(){
         let (_,control)=Control::unmanaged();
-        let gate=capacity().ok().unwrap();
+        let gate=capacity(CAP as usize).ok().unwrap();
         let now=Instant::now();
         let mut retry=now;
         let mut deferred=Vec::new();
@@ -392,7 +462,7 @@ mod tests{
 
     #[tokio::test]
     async fn reservation_signal_does_not_return_a_slot(){
-        let gate=capacity().ok().unwrap();
+        let gate=capacity(CAP as usize).ok().unwrap();
         let take=|h:Hint|gate.try_admit(h.due,&[h]);
         let (tx,rx)=oneshot::channel();
         let mut choice=Selection{tx:None,permit:take(hint(1,11)).unwrap(),version:1,

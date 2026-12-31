@@ -105,6 +105,23 @@ class MmapTest(unittest.TestCase):
         self.launch(None, role="api", error="LAB_PLAN_CONFIG", scope="ba01-scope", flags={plan:"1"})
         self.assertEqual(self.launch(None, scope="ba01-scope", flags={"PGOPTIONS":"other"}), base)
 
+    def test_one_local_slot_restricts_only_scoped_worker(self):
+        flag="BILLING_LAB_LOCAL_SLOTS"
+        primary={"BILLING_LAB_ADMISSION":"2"}
+        opts={**primary,flag:"1"}
+        base=self.launch(None,scope="ba01-scope",flags=primary)
+        self.assertNotIn(flag,base)
+        self.assertEqual(self.launch(None,scope="ba01-scope",flags=opts),{**base,flag:"1"})
+        self.assertNotIn(flag,self.launch(None,"init",flags=opts))
+        for value in ("","0","2","3","01","1 ","true"):
+            self.launch(None,scope="ba01-scope",flags={**primary,flag:value},
+                        error="LAB_LOCAL_SLOTS_CONFIG")
+        for role in ("api","worker","standalone"):
+            self.launch(None,role,flags={flag:"1"},error="LAB_LOCAL_SLOTS_CONFIG")
+        self.launch(None,scope="ba01-scope",flags={flag:"1"},error="LAB_LOCAL_SLOTS_CONFIG")
+        self.launch(None,"api",scope="ba01-scope",flags=opts,error="LAB_ADMISSION_CONFIG")
+        self.launch(None,scope="ba01-scope",flags=opts,wake="poll",error="LAB_WORKER_WAKE_CONFIG")
+
     def test_worker_bounded_admission_exact_opt_in(self):
         flag = "BILLING_LAB_ADMISSION"
         config = {flag:"2"}
