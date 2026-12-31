@@ -5,6 +5,7 @@ Conector fiscal de Costa Rica para aplicaciones que emiten comprobantes o regist
 | Para empezar | Contenido |
 |---|---|
 | [Laboratorio Docker](docs/RF01-DOCKER.md) | Arranque desde cero, empresa sintética, M2M y ejemplo de integración con simulador TLS. |
+| [BA-01 · Perfiles privados](docs/BA01-LAB.md) | Minimal, Standard, Distributed y candidata multiempresa para un clon sintético ya aprovisionado. |
 | [Arquitectura y operación](docs/RF01-ARQUITECTURA.md) | Puertos, Nginx, API, PostgreSQL, workers, almacenamiento, recuperación y diagramas. |
 | [Integración de un backend](docs/RF01-INTEGRACION.md) | Permisos, contrato v1, ejemplos JSON, idempotencia, estados y descarga de XML. |
 | [Desarrollo y pruebas](rust/README.md) | Perfiles de compilación, recursos y límites del laboratorio. |

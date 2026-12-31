@@ -44,6 +44,24 @@ COPY --from=lab-build /out/ /usr/local/bin/
 USER 10001:10001
 CMD ["billing"]
 
+# Explicit BA-01 candidate. Requires an already provisioned synthetic clone.
+# No enrollment helpers, client keys or service data are copied into this image.
+FROM source AS lab-multi-build
+RUN cargo build --release --offline --locked --features lab-multi --bin billing \
+    && mkdir -p /out \
+    && cp target/release/billing /out/ \
+    && ln -s billing /out/billing-read \
+    && ln -s billing /out/billing-worker
+
+FROM toolchain AS lab-multi
+LABEL io.qubix.billing.lab-profile="release" io.qubix.billing.lab-features="lab-multi"
+COPY --from=lab-multi-build /out/ /usr/local/bin/
+COPY rust/migrations/ /src/migrations/
+COPY qa/ba01-lab/migrations/0708_association_grants.sql /src/migrations/
+RUN echo "d80fd5946c75630a90e2888f7761e20bdad093ece3c44d6d753a86790c7105498fd19b070606d49feab35e8fd30444ee  /src/migrations/0708_association_grants.sql" | sha384sum -c -
+USER 10001:10001
+CMD ["billing"]
+
 FROM source AS qa
 RUN /usr/bin/python3 -IB tests/cl03_xsd.py
 RUN cargo test --offline --locked --lib --no-run \

@@ -14,6 +14,8 @@
 !rust/vt02/local.py
 !rust/vt03/main.rs
 !rust/vt03/tls.rs
+# Only this immutable migration belongs to the explicit lab-multi target.
+!qa/ba01-lab/migrations/0708_association_grants.sql
 **/.env*
 **/.secrets/**
 **/*.pem

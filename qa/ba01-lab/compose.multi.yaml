@@ -1,0 +1,65 @@
+# Last overlay, only for an already provisioned, drained, isolated clone.
+# Requires compose.yaml + compose.private.yaml + compose.distributed.yaml.
+# The clone's project volumes are never initialized or imported by this file.
+name: ba01-candidate
+services:
+  bootstrap:
+    image: &candidate ba01-candidate:lab
+    cap_add: !override [DAC_OVERRIDE]
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - >-
+        test -s /exchange/ready &&
+        test -d /exchange/issuers &&
+        test -d /mock/issuers &&
+        test -d /client/actors &&
+        exec /usr/bin/python3 -IB /lab/bootstrap.py
+    volumes: !override
+      - ./lab:/lab:ro
+      - db-init:/db-init:ro
+      - signing:/exchange:ro
+      - artifacts:/store:ro
+      - mock:/mock:ro
+      - tokens:/tokens:ro
+      - client:/client:ro
+  db:
+    # An empty PostgreSQL volume is not an existing clone.
+    entrypoint: ["/bin/sh", "-ec", "test -s /var/lib/postgresql/data/PG_VERSION && exec /usr/local/bin/docker-entrypoint.sh postgres"]
+  init:
+    # The ordinary --migrate-only helper deliberately requires one company.
+    # Do not run it against an existing v2 installation. API and worker still
+    # check the installed 0708 checksum and catalog before accepting work.
+    image: *candidate
+    entrypoint: ["/bin/sh", "-ec", "test -s /exchange/ready && test -s /exchange/app.json && test -d /exchange/issuers && test -d /client/actors"]
+    volumes: !override
+      - signing:/exchange:ro
+      - client:/client:ro
+  vt04-sim:
+    image: *candidate
+    environment:
+      BILLING_LAB_SCOPE: ba01-scope
+  billing-api:
+    image: *candidate
+    environment:
+      BILLING_LAB_SCOPE: ba01-scope
+    volumes: !override
+      - ./lab:/lab:ro
+      - signing:/exchange:ro
+      - artifacts:/store
+      - tokens:/tokens
+  worker:
+    image: *candidate
+    environment:
+      BILLING_LAB_SCOPE: ba01-scope
+    volumes: !override
+      - ./lab:/lab:ro
+      - signing:/exchange:ro
+      - artifacts:/store
+      - tokens:/tokens
+  client:
+    # The single-issuer smoke client is not a v2 application.
+    image: *candidate
+    scale: 0
+    command: ["python3", "-IB", "-c", "raise SystemExit(1)"]
+    volumes: !reset []
